@@ -1406,7 +1406,6 @@ impl Art {
             background(ctx, g, color)
         }
         let s = ctx.screen;
-        let mut p = ctx.background();
         // The blurred cover drifts slowly and leans with the pointer, so the
         // background feels alive and tied to the artwork instead of static.
         // The crop window stays inside the texture at every offset.
@@ -1429,6 +1428,7 @@ impl Art {
                 0.88,
             )
         };
+        let mut p = ctx.background();
         if wall_alpha > 0.001 {
             if let Some(old) = self.previous {
                 p.image(
