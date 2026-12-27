@@ -1407,7 +1407,28 @@ impl Art {
         }
         let s = ctx.screen;
         let mut p = ctx.background();
-        let uv = rect(0.03, 0.06, 0.94, 0.88);
+        // The blurred cover drifts slowly and leans with the pointer, so the
+        // background feels alive and tied to the artwork instead of static.
+        // The crop window stays inside the texture at every offset.
+        let uv = if ctx.theme.reduce_motion {
+            rect(0.03, 0.06, 0.94, 0.88)
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(33));
+            let time = ctx.time as f32;
+            let drift = vec2((time * 0.05).sin(), (time * 0.037).cos()) * 0.012;
+            let pointer = ctx.input.pointer.map_or(vec2(0., 0.), |p| {
+                vec2(p.x / s.width().max(1.) - 0.5, p.y / s.height().max(1.) - 0.5)
+            });
+            let px = ctx.animate(Id::new("wall-parallax-x"), pointer.x, Tuning::SMOOTH);
+            let py = ctx.animate(Id::new("wall-parallax-y"), pointer.y, Tuning::SMOOTH);
+            let shift = drift + vec2(px, py) * 0.03;
+            rect(
+                0.03 + shift.x.clamp(-0.025, 0.025),
+                0.06 + shift.y.clamp(-0.04, 0.04),
+                0.94,
+                0.88,
+            )
+        };
         if wall_alpha > 0.001 {
             if let Some(old) = self.previous {
                 p.image(
