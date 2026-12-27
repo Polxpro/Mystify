@@ -431,7 +431,15 @@ impl Desk {
                     // The last letters settle while the next line begins.
                     if synced && mode != LyricMode::Line && (on || lit > 0.01) {
                         let glow = WHITE.fade(if on { 1. } else { lit });
-                        let mut looks = looks(&line.words, words, &main, now, l.is_rtl, mode == LyricMode::Word, glow);
+                        // Fill is only as exact as the timings behind it. With real
+                        // syllable cues the light sweeps through the word and held
+                        // letters move one by one; with line timing alone the word
+                        // starts are estimates, so each word lights up whole instead
+                        // of faking a gradual sweep inside it.
+                        let cues = l.lines[i].syllables.len();
+                        let exact = cues > 0 && cues * 2 >= line.words.len();
+                        let whole = mode == LyricMode::Word || !exact;
+                        let mut looks = looks(&line.words, words, &main, now, l.is_rtl, whole, glow);
                         if !on {
                             for l in &mut looks {
                                 (l.1.lift, l.1.grow) = (l.1.lift * lit, l.1.grow * lit)
