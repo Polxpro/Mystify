@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 
 mod journal;
 mod page;
+mod sync;
 pub mod picture;
 mod recap;
 #[cfg(test)]
@@ -174,6 +175,9 @@ pub struct Listening {
     last_skip: u64,
     cleared_generation: Option<u64>,
     journal: Option<journal::Journal>,
+    sync: Option<sync::Sync>,
+    sync_tried: bool,
+    sync_user: String,
     loading: bool,
     want_load: bool,
     full_loaded: bool,
@@ -243,6 +247,11 @@ impl Listening {
     }
 
     fn clear(&mut self, generation: u64) {
+        // Let history sync publish a tombstone so other devices do not
+        // resurrect the cleared plays on the next cycle.
+        if !self.sync_user.is_empty() {
+            sync::note_local_clear(&self.sync_user);
+        }
         self.active = None;
         self.cleared_generation = Some(generation);
         self.plays.clear();
@@ -407,6 +416,51 @@ impl Listening {
                     self.loading = false;
                 }
                 journal::Event::Cleared => self.error = None,
+                journal::Event::Synced(mut log) => {
+                    let recent: Vec<String> =
+                        log.iter().rev().take(500).map(|p| p.uri.clone()).collect();
+                    if self.full_loaded {
+                        // Keep the in-RAM progress of the currently playing
+                        // track, which may be ahead of the journal file.
+                        if self.active.is_some() {
+                            if let Some(current) = self.plays.back().cloned() {
+                                match log.iter_mut().rev().find(|p| p.started_ms == current.started_ms) {
+                                    Some(saved) => {
+                                        saved.heard_ms = saved.heard_ms.max(current.heard_ms);
+                                        saved.skipped = current.skipped;
+                                    }
+                                    None => log.push_back(current),
+                                }
+                            }
+                        }
+                        log.drain(..log.len().saturating_sub(KEEP));
+                        self.plays = log;
+                        self.page.invalidate();
+                    }
+                    // Not fully loaded: the merged journal is already on
+                    // disk and the lazy load will read it, so keep the
+                    // session-only plays in RAM untouched. Still refresh
+                    // the player's recent tracks from the merged log.
+                    if enabled {
+                        player.send(PlayerCommand::SetRecentTracks(recent));
+                    }
+                }
+            }
+        }
+        // Optional GitHub history sync (docs/sync.md). Started once the
+        // account is known; follows the local-history toggle.
+        if !self.sync_tried && enabled {
+            self.sync_tried = true;
+            self.sync_user = user.to_owned();
+            self.sync = sync::maybe_start(user, enabled);
+        }
+        if let Some(sync) = &self.sync {
+            sync.set_enabled(enabled);
+            while let Ok(downloaded) = sync.events.try_recv() {
+                self.send(journal::Change::Merge {
+                    plays: downloaded.plays,
+                    clear_before_ms: downloaded.clear_before_ms,
+                });
             }
         }
     }
