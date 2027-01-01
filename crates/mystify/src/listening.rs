@@ -454,14 +454,20 @@ impl Listening {
             self.sync_user = user.to_owned();
             self.sync = sync::maybe_start(user, enabled);
         }
+        // Drain first, then send: self.send needs &mut self, so the
+        // immutable borrow of self.sync must end before merging.
+        let mut downloaded = Vec::new();
         if let Some(sync) = &self.sync {
             sync.set_enabled(enabled);
-            while let Ok(downloaded) = sync.events.try_recv() {
-                self.send(journal::Change::Merge {
-                    plays: downloaded.plays,
-                    clear_before_ms: downloaded.clear_before_ms,
-                });
+            while let Ok(batch) = sync.events.try_recv() {
+                downloaded.push(batch);
             }
+        }
+        for batch in downloaded {
+            self.send(journal::Change::Merge {
+                plays: batch.plays,
+                clear_before_ms: batch.clear_before_ms,
+            });
         }
     }
 
