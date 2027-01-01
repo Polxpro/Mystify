@@ -30,9 +30,7 @@ impl Desk {
                 self.v.submenu = None;
                 ctx.set_focus(None);
                 if item.kind == LibraryKind::LikedSongs {
-                    if local_files::is_local_uri(&track.uri) {
-                        ctx.toast(Some(Icon::Info), tr("Local files can only be added to playlists"));
-                    } else if !self.saved(&track.uri) {
+                    if !self.saved(&track.uri) {
                         self.like(ctx, &track);
                     } else {
                         ctx.toast(Some(Icon::Info), tr("Already in Liked Songs"));
@@ -66,6 +64,19 @@ impl Desk {
             Do::Change(Change::Like(t, _)) => self.like(ctx, &t),
             Do::Change(c) => self.change(ctx, c),
             Do::Open(r) => self.go(r),
+            Do::ToggleFriends => self.flip(Pane::Friends),
+            Do::TogglePrivateSession => {
+                let next = !self.extra.private_session;
+                self.set_private_session(next);
+                ctx.toast(
+                    Some(Icon::Eye),
+                    if next {
+                        tr("Private session enabled")
+                    } else {
+                        tr("Private session disabled")
+                    },
+                );
+            }
             Do::Copy(u) => copy(ctx, &u),
             Do::CopyText { text, toast } => {
                 ctx.copy_text(text);
@@ -106,7 +117,7 @@ impl Desk {
                 if self.remote_target().is_some() {
                     ctx.toast(Some(Icon::Info), tr("Shuffle style applies on this computer."));
                 } else if !self.audio.shuffle {
-                    ctx.toast(Some(Icon::Shuffle), tr("Style saved. Click Shuffle to turn it on."));
+                    ctx.toast(Some(Self::shuffle_style_icon(mode)), tr("Style saved. Click Shuffle to turn it on."));
                 }
             }
             Do::Snooze(days) => {
@@ -120,6 +131,7 @@ impl Desk {
                     self.single(t)
                 }
             }
+            Do::FixLocal(t) => self.fixer_song(&t),
             Do::Queue(next) => {
                 if let Some(t) = self.playable(ctx, song) {
                     self.queue_track_active(t, next);
@@ -131,7 +143,10 @@ impl Desk {
                 SleepChoice::EndOfTrack => self.set_sleep_end_of_track(ctx),
                 SleepChoice::Cancel => self.clear_sleep(Some(ctx)),
             },
-            Do::Radio { label, context, seed } => self.start_radio(ctx, label, context, seed),
+            Do::Radio { label, context, seed } => {
+                let selected = song.filter(|t| t.uri == context).cloned();
+                self.start_radio(ctx, label, context, seed, selected);
+            }
             Do::Discover(seed) => self.start_discover(ctx, seed),
             Do::BlockArtist { uri, name, blocked } => self.block_artist(ctx, uri, &name, blocked),
             Do::Credits(track) => self.open_credits(ctx, *track),
@@ -155,6 +170,20 @@ impl Desk {
                 }
             }
             Do::ExportCancel => self.cancel_export(ctx),
+            Do::PickImportAudio => {
+                self.open_import_modal(ctx, Vec::new());
+            }
+            Do::ImportLocal(t) => self.import_local_track(ctx, &t),
+            Do::DeleteImported(uri, title) => {
+                if self.v.offline {
+                    ctx.toast(
+                        Some(Icon::WarningCircle),
+                        tr("Connect to the internet to delete imported files"),
+                    );
+                } else {
+                    self.jobs.delete_imported_audio(uri, title);
+                }
+            }
             Do::Extension(run, id) => self.extensions.press_menu(run, id),
             Do::EditProfile(u) => self.open_profile_edit(ctx, &u),
             Do::CopyProfile(u) => {
@@ -185,7 +214,14 @@ impl Desk {
         Some(song)
     }
 
-    fn start_radio(&mut self, ctx: &mut Context, label: String, context: String, seed: String) {
+    fn start_radio(
+        &mut self,
+        ctx: &mut Context,
+        label: String,
+        context: String,
+        seed: String,
+        selected: Option<Track>,
+    ) {
         let seed = if !seed.is_empty() {
             seed
         } else {
@@ -200,7 +236,7 @@ impl Desk {
         };
         self.v.radio_seq = self.v.radio_seq.wrapping_add(1);
         let request = self.v.radio_seq;
-        self.jobs.radio(label, context, seed, request);
+        self.jobs.radio(label, context, seed, selected, request);
         ctx.toast(Some(Icon::Music), tr("Starting radio…"));
     }
 

@@ -9,8 +9,17 @@ use rust_glass::{accessibility::Node, headless::Headless, input::{Event as E, Mo
 
 mod casting;
 mod discover;
+mod discover_weekly;
+mod lyric_timing;
+mod many_songs;
+mod downloads;
+mod found;
+mod moods;
 mod own_sections;
+mod gallery;
 mod own_themes;
+mod save_menu;
+mod hidden_tracks;
 
 const NORMAL: (u32, u32) = (1340, 844);
 const SMALL: (u32, u32) = (760, 540);
@@ -101,13 +110,13 @@ async fn everyday_listening_shortcuts() {
                 .rect.center()
         };
         use mystify_player::ShuffleMode;
-        for (label, mode) in [("Balanced", ShuffleMode::Balanced), ("Fresh", ShuffleMode::Fresh), ("Random", ShuffleMode::Random)] {
+        for (label, mode) in [("Balanced", ShuffleMode::Balanced), ("Fresh", ShuffleMode::Fresh), ("Smart shuffle", ShuffleMode::Smart), ("Random", ShuffleMode::Random)] {
             let shuffle = find(&ctx, "Shuffle");
             step(&mut d, &mut ctx, &[E::PointerMoved(shuffle)]);
             step(&mut d, &mut ctx, &[E::SecondaryDown]);
             step(&mut d, &mut ctx, &[]);
             assert!(matches!(d.v.menu, Some(menus::Menu::ShuffleStyle)), "{skin:?} shuffle menu");
-            for choice in ["Random", "Balanced", "Fresh"] {
+            for choice in ["Random", "Balanced", "Fresh", "Smart shuffle"] {
                 find(&ctx, choice);
             }
             let point = find(&ctx, label);
@@ -154,6 +163,159 @@ async fn everyday_listening_shortcuts() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an isolated MYSTIFY_FIXTURE data directory and fixture token"]
+async fn shuffle_style_menu_updates_queue_and_fits_smart_shuffle() {
+    use mystify_core::catalog::ArtistRef;
+    use mystify_player::{PlayerCommand, ShuffleMode};
+    use rust_glass::text::Weight;
+
+    let base = PathBuf::from(std::env::var_os("MYSTIFY_FIXTURE").expect("a fixture directory"));
+    assert!(base.is_absolute() && user_data::data_dir().starts_with(&base));
+    assert!(std::env::var("SPOTIFY_ACCESS_TOKEN").is_ok_and(|s| s == "fixture"));
+    let session = AuthSession::from_default().await.expect("fixture session");
+    let extra = Extras {
+        skin: Some(Skin::Glass),
+        language: Some(i18n::Language::English),
+        reduce: true,
+        ..Default::default()
+    };
+    let mut d = Desk::from_preloaded(session::PreloadedDesk::build(session, Some(extra)));
+    d.player.set_volume(0.);
+    d.news = None;
+    d.jobs.user = "fixture".into();
+    d.look = Look::of(Skin::Glass);
+    d.v.restore = None;
+    d.loading.clear();
+    d.v.pane = Pane::Queue;
+    d.v.test_interface = Some(base.join("shuffle-queue-ui.json"));
+
+    let mk = |id: &str, artist: &str| Track {
+        title: format!("Song {id}"),
+        uri: format!("spotify:track:{id}"),
+        duration_ms: 180_000,
+        artist_names: artist.into(),
+        artists: vec![ArtistRef {
+            name: artist.into(),
+            uri: format!("spotify:artist:{artist}"),
+        }],
+        playable: true,
+        ..Default::default()
+    };
+    let tracks = vec![
+        mk("a0", "Alpha"),
+        mk("a1", "Alpha"),
+        mk("a2", "Alpha"),
+        mk("b1", "Beta"),
+        mk("b2", "Beta"),
+        mk("c1", "Gamma"),
+        mk("d1", "Delta"),
+        mk("e1", "Epsilon"),
+    ];
+    d.player.send(PlayerCommand::SetShuffle(true));
+    d.player.send(PlayerCommand::Restore {
+        label: "Metal Mix".into(),
+        uri: "spotify:playlist:metal".into(),
+        tracks,
+        index: 0,
+        position_ms: 0,
+        volume: 0.0,
+        played: None,
+    });
+    d.player.send(PlayerCommand::SetRecentTracks(vec![
+        "spotify:track:c1".into(),
+        "spotify:track:b1".into(),
+    ]));
+
+    let mut ctx = Context::new();
+    ctx.set_accessibility(true);
+    let glow = glow(&mut ctx);
+    let step = |d: &mut Desk, ctx: &mut Context, events: &[E]| {
+        ctx.begin_frame(vec2(1440., 860.), 1., ctx.time + 1. / 60., events);
+        d.tick(ctx);
+        d.shell(ctx, glow);
+        ctx.end_frame();
+    };
+    step(&mut d, &mut ctx, &[E::Focus(true)]);
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(5));
+        step(&mut d, &mut ctx, &[]);
+        if d.audio.shuffle && d.audio.upcoming.len() == 7 {
+            break;
+        }
+    }
+    step(&mut d, &mut ctx, &[]);
+    assert!(d.audio.shuffle);
+    assert_eq!(d.audio.upcoming.len(), 7);
+
+    let find_node = |ctx: &Context, name: &str| {
+        ctx.access_nodes()
+            .iter()
+            .rev()
+            .find(|n| n.label == name && ctx.screen.contains(n.rect.center()))
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .rect
+    };
+
+    // Open ShuffleStyle popup via right-click and confirm "Smart shuffle" fits without truncation.
+    let shuffle = find_node(&ctx, "Shuffle").center();
+    step(&mut d, &mut ctx, &[E::PointerMoved(shuffle)]);
+    step(&mut d, &mut ctx, &[E::SecondaryDown]);
+    step(&mut d, &mut ctx, &[]);
+    assert!(matches!(d.v.menu, Some(menus::Menu::ShuffleStyle)));
+    let smart_row = find_node(&ctx, "Smart shuffle");
+    let label_w = ctx.measure("Smart shuffle", 14.5, Weight::Medium).x;
+    let hint_w = ctx.measure("Mix in recommendations", 12.5, Weight::Medium).x;
+    assert!(
+        smart_row.width() >= label_w + hint_w + 66.,
+        "ShuffleStyle menu row ({}) must fit Smart shuffle ({label_w}) + hint ({hint_w})",
+        smart_row.width()
+    );
+
+    // Choose Balanced: UI queue must update so Alpha does not repeat first and artists space out.
+    let balanced_pt = find_node(&ctx, "Balanced").center();
+    for ev in [E::PointerMoved(balanced_pt), E::PointerDown, E::PointerUp] {
+        step(&mut d, &mut ctx, &[ev]);
+    }
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(5));
+        step(&mut d, &mut ctx, &[]);
+        if d.audio.upcoming[0].track.artist_names != "Alpha"
+            && d.audio.upcoming.windows(2).all(|w| w[0].track.artist_names != w[1].track.artist_names)
+        {
+            break;
+        }
+    }
+    assert_eq!(d.shuffle_mode(), ShuffleMode::Balanced);
+    assert_ne!(d.audio.upcoming[0].track.artist_names, "Alpha");
+    assert!(d.audio.upcoming.windows(2).all(|w| w[0].track.artist_names != w[1].track.artist_names));
+
+    // Choose Fresh: UI queue must move recently played b1 and c1 to the very end.
+    let shuffle = find_node(&ctx, "Shuffle").center();
+    step(&mut d, &mut ctx, &[E::PointerMoved(shuffle)]);
+    step(&mut d, &mut ctx, &[E::SecondaryDown]);
+    step(&mut d, &mut ctx, &[]);
+    let fresh_pt = find_node(&ctx, "Fresh").center();
+    for ev in [E::PointerMoved(fresh_pt), E::PointerDown, E::PointerUp] {
+        step(&mut d, &mut ctx, &[ev]);
+    }
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(5));
+        step(&mut d, &mut ctx, &[]);
+        let len = d.audio.upcoming.len();
+        if len == 7
+            && d.audio.upcoming[len - 2].track.uri == "spotify:track:b1"
+            && d.audio.upcoming[len - 1].track.uri == "spotify:track:c1"
+        {
+            break;
+        }
+    }
+    assert_eq!(d.shuffle_mode(), ShuffleMode::Fresh);
+    let len = d.audio.upcoming.len();
+    assert_eq!(d.audio.upcoming[len - 2].track.uri, "spotify:track:b1");
+    assert_eq!(d.audio.upcoming[len - 1].track.uri, "spotify:track:c1");
 }
 
 /// The app and its glow.
@@ -374,6 +536,70 @@ impl Walk {
     }
 }
 
+/// Column clicks share the playlist dropdown, saved preference, and displayed row order.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an isolated MYSTIFY_FIXTURE data directory and a GPU"]
+async fn track_headers_sort_in_both_skins() {
+    use rust_glass::accessibility::Role;
+    let base = PathBuf::from(std::env::var_os("MYSTIFY_FIXTURE").expect("a fixture directory"));
+    assert!(base.is_absolute() && user_data::data_dir().starts_with(&base));
+    for (skin, tag) in [(Skin::Glass, "glass"), (Skin::Spotify, "spotify")] {
+        let mut w = Walk::new(WIDE).await;
+        w.app.0.set_skin(&mut w.host.ctx, skin);
+        w.desk().extra.reduce = true;
+        w.desk().extra.track_columns = TrackColumns::default();
+        w.desk().extra.playlist_sort.clear();
+        let route = list("m_road");
+        w.go(route.clone()).await;
+        let mut playlist = match w.desk().pages[&route].as_ref() {
+            Page::List(l) => l.clone(),
+            _ => panic!("a fixture playlist"),
+        };
+        for (i, track) in playlist.tracks.iter_mut().enumerate() {
+            track.added_at = format!("2026-12-{:02}T08:00:00Z", 1 + i % 28);
+        }
+        w.desk().pages.insert(route.clone(), Arc::new(Page::List(playlist)));
+        let saved_path = w.out.join(format!("143-{tag}-interface.json"));
+        w.desk().v.test_interface = Some(saved_path.clone());
+        w.wait().await;
+        for (label, key, desc) in [
+            ("Title", PlaylistSort::Title, false),
+            ("Title", PlaylistSort::Title, true),
+            ("Album", PlaylistSort::Album, false),
+            ("Plays", PlaylistSort::Plays, true),
+            ("Plays", PlaylistSort::Plays, false),
+            ("Plays", PlaylistSort::Custom, false),
+            ("Date added", PlaylistSort::Added, true),
+            ("Time", PlaylistSort::Duration, true),
+        ] {
+            let header = format!("{}: {}", tr("Sort by"), tr(label));
+            w.click(&header);
+            w.wait().await;
+            let setting = PlaylistSortSetting { key, desc };
+            assert_eq!(w.desk().playlist_sort_for(route.uri(), false), setting, "{tag}: {label}");
+            let saved: Extras = serde_json::from_slice(&std::fs::read(&saved_path).unwrap()).unwrap();
+            assert_eq!(saved.playlist_sort.get(route.uri()), Some(&setting), "{tag}: saved {label}");
+            let direction = (key != PlaylistSort::Custom).then(|| tr(if desc { "Descending" } else { "Ascending" }));
+            assert_eq!(w.node(&header).unwrap().value.as_deref(), direction, "{tag}: arrow for {label}");
+            assert!(w.host.ctx.access_nodes().iter().any(|n| {
+                n.role == Role::ComboBox && n.label == playlist_sort_label(key, false)
+            }), "{tag}: dropdown must follow {label}");
+            let page = w.desk().pages[&route].clone();
+            let tracks = page.playback().unwrap().2;
+            let expected: Vec<_> = playlist_sort_order(tracks, setting).iter().map(|&i| tracks[i].uri.as_str()).collect();
+            let shown: Vec<_> = w.desk().v.right_targets.iter().filter_map(|(_, menu)| match menu {
+                menus::Menu::Song(t, _) => Some(t.uri.clone()),
+                _ => None,
+            }).collect();
+            assert!(!shown.is_empty(), "{tag}: visible songs");
+            assert_eq!(shown, expected[..shown.len()], "{tag}: sorted rows for {label}");
+        }
+        w.at(Vec2::ZERO);
+        w.wait().await;
+        w.save(&format!("143-{tag}-track-headers"));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
 async fn every_page() {
@@ -421,6 +647,42 @@ async fn every_page() {
     // Everything that can be pressed has a name for a screen reader.
     let nameless: Vec<_> = w.host.ctx.access_nodes().iter().filter(|n| n.role.clickable() && n.label.is_empty()).map(|n| n.rect).collect();
     assert!(nameless.is_empty(), "controls without a name at {nameless:?}");
+}
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
+async fn liked_songs_by_artist() {
+    let artist = Route::item("spotify:artist:ferry");
+    let shortcut = "Liked Songs by Night Ferry";
+    for skin in [Skin::Glass, Skin::Spotify] {
+        let mut w = Walk::new(NORMAL).await;
+        w.app.0.set_skin(&mut w.host.ctx, skin);
+        w.go(artist.clone()).await;
+        w.save(&format!("artist-{skin:?}"));
+        w.click(shortcut);
+        w.wait().await;
+        w.save(&format!("artist-likes-{skin:?}"));
+        assert_ne!(w.desk().route, artist);
+        assert!(w.node("Cabin 412").is_some());
+        assert!(w.node("Stairwell, 4 a.m.").is_some(), "{skin:?}: missing featured credit");
+        let by_artist = |t: &Track| t.artists.iter().any(|a| a.uri == artist.uri());
+        assert!(w.desk().v.right_targets.iter().all(|(_, menu)| match menu {
+            menus::Menu::Song(t, _) => by_artist(t),
+            _ => true,
+        }));
+
+        // The upper Play button starts the list. Pause before the fixture needs audio.
+        w.press(w.top("Play"));
+        w.desk().player.send(PlayerCommand::SetPaused(true));
+        w.click("Back");
+        w.wait().await;
+        assert_eq!(w.desk().route, artist);
+        assert!(w.node(shortcut).is_some());
+        let audio = &w.desk().audio;
+        assert_eq!(audio.context_uri, "mystify:liked:spotify:artist:ferry");
+        assert_eq!(audio.context_len, 9);
+        assert!(audio.now_playing.as_ref().is_some_and(by_artist));
+        assert!(audio.upcoming.iter().all(|item| by_artist(&item.track)));
+    }
 }
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
@@ -723,9 +985,14 @@ async fn spotify_sidebar() {
     w.at(art);
     w.frames(40);
     w.save("sb-2-song-hover");
-    for name in ["Share", "Song options", "Close panel", "Open queue", "Show all"] {
+    for name in ["Share", "Song options", "Close panel", "Show all"] {
         assert!(w.find(name).is_some(), "{name} is missing");
     }
+    w.click("Lyrics preview");
+    w.wait().await;
+    assert!(w.desk().v.lyrics_open && w.desk().v.pane == Pane::Details, "all lyrics open beside the song");
+    w.desk().v.lyrics_open = false;
+    w.wait().await;
     w.events(&[E::Scroll(vec2(0., -2000.))]);
     w.wait().await;
     w.save("sb-3-song-end");
@@ -767,6 +1034,42 @@ async fn spotify_sidebar() {
     w.wait().await;
     assert!(w.find("Recently played").is_none());
     w.save("sb-9-lyrics");
+}
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
+async fn glass_details_preview_the_lyrics() {
+    let mut w = Walk::playing(NORMAL).await;
+    w.play("water", 1, 74_000, true).await;
+    w.desk().v.pane = Pane::Details;
+    w.wait().await;
+    w.save("gd-1-details");
+    w.click("Lyrics preview");
+    w.wait().await;
+    assert!(w.desk().v.lyrics_open && w.desk().v.pane == Pane::Details);
+    w.save("gd-2-lyrics");
+}
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
+async fn glass_queue_shows_what_was_played() {
+    let mut w = Walk::playing(NORMAL).await;
+    w.desk().v.pane = Pane::Queue;
+    w.wait().await;
+    w.save("gq-1-queue");
+    let here = fixture::all_tracks()[6].clone();
+    w.desk().extra.played = vec![RecentItem { added_at: "2026-12-23T19:00:00Z".into(), ..recent_item_from_track(&here) }];
+    w.click("Recently played");
+    w.wait().await;
+    w.save("gq-2-played");
+    let elsewhere = fixture::all_tracks()[1].title.clone();
+    assert!(w.find(&here.title).is_some(), "a song played here");
+    assert!(w.find(&elsewhere).is_some(), "a song the account played elsewhere");
+    let row = w.find(&here.title).unwrap();
+    w.at(row);
+    w.frames(40);
+    w.save("gq-3-hover");
+    w.click("Next up");
+    w.wait().await;
+    assert!(w.desk().v.queue_tab == 0);
 }
 /// Lyrics with held and quick words, a pause, and lines that not everybody can read.
 fn sung_page() -> Page {
@@ -1558,7 +1861,10 @@ async fn play_sound(w: &mut Walk, album: &str) {
     let page = w.desk().pages[&r].clone();
     let mut track = page.playback().expect("a playable page").2[1].clone();
     (track.uri, track.duration_ms) = (uri.into(), len as u64 * 1000 / rate as u64);
-    let file = local_files::LocalFile { uri: uri.into(), path, title: track.title.clone(), artist: String::new(), album: String::new(), duration_ms: track.duration_ms };
+    let file = local_files::LocalFile {
+        uri: uri.into(), path, title: track.title.clone(), artist: String::new(), album: String::new(),
+        duration_ms: track.duration_ms, track_number: track.track_number, disc_number: track.disc_number,
+    };
     local_files::save_registry(&[file]).expect("a profile to write to");
     w.desk().start("Sound", uri, &[track], 0);
     w.wait().await;
@@ -2560,6 +2866,61 @@ async fn custom_controls() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
+async fn download_artwork() {
+    async fn check_download(w: &mut Walk, path: PathBuf, original: &[u8]) {
+        w.click("Download artwork");
+        let start = Instant::now();
+        while !std::fs::read(&path).is_ok_and(|bytes| bytes == original) {
+            assert!(start.elapsed() < Duration::from_secs(15), "missing or changed: {path:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        w.wait().await;
+    }
+
+    let original = fixture::image("fixture:water.jpg").expect("fixture cover");
+    for (skin, tag) in [(Skin::Glass, "glass"), (Skin::Spotify, "flat")] {
+        let mut w = Walk::new(NORMAL).await;
+        let dir = w.out.join(format!("downloads-{tag}-{}", uuid::Uuid::new_v4()));
+        w.desk().extra.download_dir = Some(dir.to_string_lossy().into_owned());
+        w.desk().extra.artwork = ArtworkQuality::Low;
+        w.desk().extra.skin = Some(skin);
+        w.desk().look = Look::of(skin);
+        w.desk().player.send(PlayerCommand::Restore {
+            label: "Long Way Down to Water".into(), uri: "spotify:album:water".into(),
+            tracks: fixture::all_tracks().into_iter().take(10).collect(), index: 1,
+            position_ms: 74_000, volume: 0.7, played: None,
+        });
+        w.wait().await;
+        w.desk().expand_player();
+        w.wait().await;
+        let cover = w.host.ctx.access_nodes().iter()
+            .find(|n| n.label == "Play" && n.rect.width() > 80.).expect("player cover").rect;
+        w.at(cover.center());
+        w.wait().await;
+        w.at(w.find("Download artwork").unwrap());
+        w.wait().await;
+        w.save(&format!("player-{tag}"));
+        check_download(&mut w, dir.join("Vera Lund - Long Way Down to Water.jpg"), &original).await;
+        assert!(!w.desk().audio.is_playing() && w.desk().v.enlarged_art.is_none());
+        w.click("Enlarge artwork");
+        w.wait().await;
+        w.at(w.find("Download artwork").unwrap());
+        w.wait().await;
+        w.save(&format!("enlarged-{tag}"));
+        w.click("Zoom in");
+        w.wait().await;
+        check_download(&mut w, dir.join("Vera Lund - Long Way Down to Water (2).jpg"), &original).await;
+        assert!(w.desk().v.enlarged_art.as_ref().unwrap().zoom > 1.);
+        w.save(&format!("saved-{tag}"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        w.click("Close artwork");
+        w.wait().await;
+        assert!(w.desk().v.enlarged_art.is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
 async fn enlarge_artwork() {
     for (skin, tag) in [(Skin::Glass, "glass"), (Skin::Spotify, "flat")] {
         let mut w = Walk::new(SMALL).await;
@@ -2579,7 +2940,7 @@ async fn enlarge_artwork() {
             match kind {
                 "album" => w.tap(Key::Escape),
                 "playlist" => w.click("Close artwork"),
-                _ => w.press(vec2(380., 270.)),
+                _ => w.press(vec2(24., 24.)),
             }
             assert!(w.desk().v.enlarged_art.as_ref().is_some_and(|p| p.closing.is_some()));
             w.wait().await;
@@ -2591,11 +2952,15 @@ async fn enlarge_artwork() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
-async fn theme_editor_and_updates() {
+async fn theme_editor() {
     for (skin, tag, size) in [(Skin::Glass, "glass", NORMAL), (Skin::Spotify, "flat", SMALL)] {
         let mut w = Walk::new(size).await;
-        w.desk().extra.skin = Some(skin);
-        w.desk().look = Look::of(skin);
+        w.app.0.set_skin(&mut w.host.ctx, skin);
+        // Glass only shows the editor for a previously selected custom theme.
+        if skin == Skin::Glass {
+            w.app.0.set_theme(&mut w.host.ctx, "custom");
+        }
+        w.desk().v.settings_tab = settings::SettingsTab::Appearance;
         w.go(Route::Settings).await;
         w.scroll_to("Dracula", 170.).await;
         w.save(&format!("themes-{tag}"));
@@ -2631,13 +2996,24 @@ async fn theme_editor_and_updates() {
         w.click("Reset colors");
         w.wait().await;
         assert_eq!(original, w.desk().extra.custom_colors);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
+async fn updates_from_settings_and_sidebar() {
+    for (skin, tag) in [(Skin::Glass, "glass"), (Skin::Spotify, "flat")] {
+        let mut w = Walk::new(NORMAL).await;
+        w.app.0.set_skin(&mut w.host.ctx, skin);
+        w.desk().v.settings_tab = settings::SettingsTab::System;
+        w.go(Route::Settings).await;
         w.scroll_to("Check for updates", 290.).await;
-        w.desk().updater.simulated_update = Some(false);
+        w.desk().updater.simulate_update(None);
         w.click("Check for updates");
         w.wait().await;
         assert_eq!(w.desk().updater.summary(), "No new updates");
         w.save(&format!("updates-{tag}"));
-        w.desk().updater.simulated_update = Some(true);
+        w.desk().updater.simulate_update(Some("99.0.0"));
         w.click("Check for updates");
         w.wait().await;
         assert!(w.find("Update Now").is_some());
@@ -2645,6 +3021,16 @@ async fn theme_editor_and_updates() {
         w.click("Not Now");
         w.wait().await;
         assert!(!w.desk().updater.visible());
+
+        w.desk().updater.simulate_update(Some("99.0.1"));
+        w.click("Update to 99.0.0");
+        w.wait().await;
+        assert!(w.find("Update Now").is_some());
+        assert_eq!(w.desk().updater.summary(), "Update available: Mystify 99.0.1");
+        w.save(&format!("refreshed-offer-{tag}"));
+        w.click("Not Now");
+        w.wait().await;
+        assert!(w.find("Update to 99.0.1").is_some());
     }
 }
 
@@ -2670,4 +3056,329 @@ async fn about_legal_notices() {
         assert!(!w.desk().extra.open_settings.contains("legal"));
         assert!(w.node_anywhere("Check for updates").is_some());
     }
+}
+
+/// Issue #101. Force frames even after repaint requests stop to catch tiny
+/// changes to the light that would invalidate the next unrelated pointer event.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a GPU and isolated MYSTIFY_FIXTURE and app-data directories"]
+async fn settings_scroll_settles_without_full_redraws() {
+    let base = PathBuf::from(std::env::var_os("MYSTIFY_FIXTURE").expect("fixture directory"));
+    assert!(base.is_absolute() && user_data::data_dir().starts_with(&base));
+    for skin in [Skin::Spotify, Skin::Glass] {
+        let mut w = Walk::new((1434, 903)).await;
+        w.app.0.extra.graphics = Graphics::Maximum;
+        w.app.0.extra.skin = Some(skin);
+        w.app.0.look = Look::of(skin);
+        w.app.0.extra.zoom_percent = Some(115);
+        w.go(Route::Settings).await;
+        w.at(vec2(510., 420.));
+        w.frames(45);
+        w.events(&[E::Scroll(vec2(0., -380.))]);
+        let mut full = 0;
+        let mut requests = 0;
+        for _ in 0..90 {
+            w.frames(1);
+            full += usize::from(w.host.info.gpu.redrawn_px >= 1434 * 903);
+            requests += usize::from(w.host.ctx.wants_repaint());
+        }
+        println!("{skin:?}: {full} full redraws and {requests} repaint requests in 90 frames");
+        assert!(requests > 0 && requests < 90);
+        assert!(!w.host.ctx.wants_repaint());
+        assert_eq!(w.host.info.gpu.redrawn_px, 0);
+        if matches!(skin, Skin::Spotify) {
+            assert!(full < 5);
+        }
+    }
+}
+
+/// Compare the same pointer sweep at a fixed timestep, independent of display Hz.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a GPU and isolated MYSTIFY_FIXTURE and app-data directories"]
+async fn settings_scroll_and_playlist_hover_presets() {
+    let base = PathBuf::from(std::env::var_os("MYSTIFY_FIXTURE").expect("fixture directory"));
+    assert!(base.is_absolute() && user_data::data_dir().starts_with(&base));
+    let mut w = Walk::new((1500, 891)).await;
+    w.app.0.extra.skin = Some(Skin::Glass);
+    w.app.0.look = Look::of(Skin::Glass);
+    w.go(list("m_road")).await;
+    for (graphics, eco) in [
+        (Graphics::Maximum, false),
+        (Graphics::Medium, false),
+        (Graphics::Maximum, true),
+        (Graphics::Maximum, false),
+    ] {
+        w.app.0.extra.graphics = graphics;
+        w.app.0.extra.eco = eco;
+        w.at(vec2(535., 280.));
+        w.frames(45);
+        let mut full = 0;
+        for i in 0..90 {
+            w.at(vec2(535., 320. + i as f32 * 4.));
+            full += usize::from(w.host.info.gpu.redrawn_px > 1_200_000);
+        }
+        let mut tail = 0;
+        for _ in 0..30 {
+            w.frames(1);
+            tail += usize::from(w.host.info.gpu.redrawn_px > 1_200_000);
+        }
+        println!("{graphics:?} eco={eco}: {full} full redraws during hover, {tail} after");
+        if graphics == Graphics::Maximum && !eco {
+            assert!(tail > 0, "Maximum should still fade after the pointer stops");
+        } else {
+            assert!(tail < 5, "row hover should settle promptly");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a GPU and isolated MYSTIFY_FIXTURE and app-data directories"]
+async fn now_playing_regression_back_and_mini_art() {
+    let base = PathBuf::from(std::env::var_os("MYSTIFY_FIXTURE").expect("fixture directory"));
+    assert!(base.is_absolute() && user_data::data_dir().starts_with(&base));
+    let mut w = Walk::new(NORMAL).await;
+    w.go(Route::Settings).await;
+    let past = w.desk().v.past.clone();
+    let forward = w.desk().v.forward.clone();
+    assert!(!past.is_empty());
+    for fullscreen in [false, true] {
+        w.desk().v.expanded = true;
+        w.desk().v.fullscreen = fullscreen;
+        w.events(&[E::Back]);
+        let d = w.desk();
+        assert!(!d.v.expanded && !d.v.fullscreen);
+        assert_eq!(d.route, Route::Settings);
+        assert_eq!(d.v.past, past);
+        assert_eq!(d.v.forward, forward);
+    }
+    w.events(&[E::Back]);
+    assert_eq!(w.desk().route, *past.last().unwrap());
+
+    // The full player never draws either cover. The mini player has to request both.
+    struct Mini(Desk, ImageId, Track);
+    impl App for Mini {
+        fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+            self.0.tick(ctx);
+            Arc::make_mut(&mut self.0.audio).now_playing = Some(self.2.clone());
+            self.0.mini_ui(ctx, self.1, false, false);
+        }
+    }
+    let mut host = Headless::new(320, 104, 1.).unwrap();
+    let mut mini = Mini(w.app.0, glow(&mut host.ctx), Track::default());
+    std::fs::create_dir_all(base.join("art")).unwrap();
+    for (name, rgb) in [("mini-red", [255u8, 0, 0]), ("mini-blue", [0, 0, 255])] {
+        let file = format!("{name}.png");
+        image::RgbImage::from_pixel(32, 32, image::Rgb(rgb)).save(base.join("art").join(&file)).unwrap();
+        mini.2.uri = format!("spotify:track:{name}");
+        mini.2.art = ImageSet { sources: vec![ImageSource {
+            url: format!("fixture:{file}"), width: Some(32), height: Some(32),
+        }] };
+        assert!(mini.0.art.color(&mini.2.art).is_none());
+        for _ in 0..100 {
+            host.step(&mut mini, 1. / 60., &[]);
+            if mini.0.art.color(&mini.2.art).is_some() { break; }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(mini.0.art.color(&mini.2.art), Some(u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]])));
+        let pixels = host.pixels();
+        let center = (37 * 320 + 36) * 4;
+        assert_eq!(&pixels[center..center + 3], &rgb);
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn now_playing_regression_neutral_glass() {
+    struct Wall(Art, ImageId, ImageSet, BackgroundMotionStyle);
+    impl App for Wall {
+        fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+            let color = stage_color(self.0.color(&self.2).unwrap());
+            self.0.wallpaper(ctx, Some(&self.2), self.1, color.to_hex(), 54., WallpaperMotion::Paused, self.3, true);
+        }
+    }
+    css::set_skin(Skin::Glass);
+    css::set_active(Default::default());
+    let mut host = Headless::new(240, 160, 1.).unwrap();
+    let mut wall = Wall(Art::default(), glow(&mut host.ctx), ImageSet::default(), BackgroundMotionStyle::Classic);
+    for gray in [0u8, 120, 255] {
+        let url = format!("fixture:gray-{gray}");
+        wall.2 = ImageSet { sources: vec![ImageSource { url: url.clone(), width: Some(48), height: Some(48) }] };
+        let rgba = [gray, gray, gray, 255].repeat(48 * 48);
+        wall.0.insert(&mut host.ctx, url, Ok((48, 48, rgba.clone(), u32::from(gray) * 0x010101, rgba)));
+        for style in [BackgroundMotionStyle::Classic, BackgroundMotionStyle::Fluid] {
+            wall.3 = style;
+            for _ in 0..30 { host.step(&mut wall, 0.05, &[]); }
+            let pixels = host.pixels();
+            for px in pixels.chunks_exact(4) {
+                assert!(px[0].abs_diff(px[1]) <= 1 && px[1].abs_diff(px[2]) <= 1, "{style:?}: {px:?}");
+                if gray == 0 { assert!(px[0] < 12, "{style:?}: {px:?}"); }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a GPU and isolated MYSTIFY_FIXTURE and app-data directories"]
+async fn gray_cover_keeps_the_window_gray() {
+    let base = PathBuf::from(std::env::var_os("MYSTIFY_FIXTURE").expect("fixture directory"));
+    assert!(base.is_absolute() && user_data::data_dir().starts_with(&base));
+    std::fs::create_dir_all(base.join("art")).unwrap();
+    image::GrayImage::from_fn(64, 64, |x, y| image::Luma([(x + y) as u8])).save(base.join("art/water.jpg")).unwrap();
+    let mut w = Walk::playing(NORMAL).await;
+    w.desk().extra.moving_background = true;
+    w.play("water", 1, 74_000, true).await;
+    // The page has a color of its own.
+    w.go(list("m_road")).await;
+    for expanded in [false, true] {
+        w.desk().v.expanded = expanded;
+        w.wait().await;
+        w.frames(60);
+        w.save(if expanded { "gray-2-player" } else { "gray-1-window" });
+        let (pixels, width) = (w.host.pixels(), w.size.0 as usize);
+        // Between the sidebar and the page, where nothing but the background is.
+        for y in (100..700).step_by(50) {
+            let n = (y * width + 328) * 4;
+            let px = &pixels[n..n + 3];
+            assert!(px[0].abs_diff(px[1]) <= 3 && px[1].abs_diff(px[2]) <= 3, "expanded {expanded}, y {y}: {px:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a GPU and isolated MYSTIFY_FIXTURE and app-data directories"]
+async fn folded_library_edge() {
+    let base = PathBuf::from(std::env::var_os("MYSTIFY_FIXTURE").expect("fixture directory"));
+    assert!(base.is_absolute() && user_data::data_dir().starts_with(&base));
+    for skin in [Skin::Glass, Skin::Spotify] {
+        let mut w = Walk::new(NORMAL).await;
+        w.desk().extra.skin = Some(skin);
+        w.desk().look = Look::of(skin);
+        w.desk().extra.auto_hide_sidebar = false;
+        w.go(Route::Settings).await;
+        w.desk().fold_library(true);
+        w.wait().await;
+        assert!(w.desk().v.rail);
+        if skin == Skin::Spotify {
+            w.click("Open library");
+            w.wait().await;
+            assert!(!w.desk().v.rail, "{skin:?} button");
+            w.desk().fold_library(true);
+            w.wait().await;
+        } else {
+            assert!(
+                w.node_anywhere("Open library").is_none(),
+                "{skin:?} no rail unfold button"
+            );
+        }
+        assert!(w.find("Library width").is_some());
+        w.pull(160.).await;
+        assert!(!w.desk().v.rail, "{skin:?} drag");
+        w.pull(-1200.).await;
+        assert!(w.desk().v.rail);
+        w.click("Library width");
+        w.wait().await;
+        assert!(!w.desk().v.rail, "{skin:?} click");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated fixture and GPU"]
+async fn picture_disc_playbar() {
+    let base = PathBuf::from(std::env::var_os("MYSTIFY_FIXTURE").expect("fixture directory"));
+    assert!(base.is_absolute() && user_data::data_dir().starts_with(&base));
+    assert_eq!(std::env::var("SPOTIFY_ACCESS_TOKEN").unwrap(), "fixture");
+    struct Bar(Desk, f32);
+    impl App for Bar {
+        fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+            let screen = ctx.screen; ctx.background().fill(screen, 0., Color::hex(0x202934));
+            let a = rect(8., 8., self.1, if self.1 < playback::COMPACT_BAR { 104. } else { 76. });
+            Panel::new("bar", a).padding(0.).show(ctx, |ui| self.0.player_bar(ui, a, self.1 < playback::COMPACT_BAR));
+        }
+    }
+    css::set_skin(Skin::Glass);
+    let vars = std::collections::BTreeMap::from([("player-cover".to_owned(), "picture-disc".to_owned())]);
+    css::set_active(css::from_vars(std::iter::once(&vars)));
+    let extra = Extras { skin: Some(Skin::Glass), language: Some(i18n::Language::English), ..Default::default() };
+    let session = AuthSession::from_default().await.expect("fixture session");
+    let mut d = Desk::from_preloaded(session::PreloadedDesk::build(session, Some(extra)));
+    d.news = None;
+    d.look = Look::of(Skin::Glass);
+    d.v.restore = None;
+    d.jobs.user = "fixture".into();
+    let mut host = Headless::new(1060, 140, 1.).expect("graphics adapter");
+    host.ctx.set_accessibility(true);
+    host.ctx.theme.reduce_motion = false;
+    let art = ImageSet { sources: vec![ImageSource { url: "fixture:picture-disc".into(), width: Some(128), height: Some(128) }] };
+    let mut rgba = Vec::new();
+    for y in 0..128 {
+        for x in 0..128 {
+            rgba.extend_from_slice(match (x < 64, y < 64) {
+                (true, true) => &[230, 35, 45, 255],
+                (false, true) => &[35, 215, 45, 255],
+                (true, false) => &[30, 40, 235, 255],
+                (false, false) => &[240, 190, 35, 255],
+            });
+        }
+    }
+    d.art.insert_with(&mut host.ctx, "fixture:picture-disc".into(), Ok((128,128,rgba.clone(),0x334455,rgba)), true);
+    let t = Track { uri: "spotify:track:fixture-picture-disc".into(), title: "Picture Disc Test".into(), artist_names: "Synthetic Art".into(), duration_ms: 180_000, art, ..Default::default() };
+    d.audio = Arc::new(PlayerState { now_playing: Some(t), paused: true, playing: true, volume: 0., duration_ms: 180_000, ..Default::default() });
+    let mut bar = Bar(d, 1040.);
+    host.step(&mut bar, 0.05, &[E::Focus(true)]);
+    let find_cover = |h: &Headless| h.ctx.access_nodes().iter().find(|n| n.label == "Expand player").expect("cover hit target").rect;
+    let cover = find_cover(&host);
+    assert!((cover.width() - 68.).abs() < 0.1 && cover.height() == cover.width(), "full-height square hit target: {cover:?}");
+    let before = host.pixels();
+    let sample = |p: &[u8], x: usize, y: usize| -> [u8;4] { p[(y*1060+x)*4..(y*1060+x)*4+4].try_into().unwrap() };
+    let c = cover.center();
+    let x = (c.x + 11.) as usize;
+    let y = (c.y - 13.) as usize;
+    let green = sample(&before,x,y);
+    assert!(green[1] > green[0] + 70, "original top-right quadrant: {green:?}");
+    let outer = sample(&before, (c.x - 22.) as usize, (c.y - 13.) as usize);
+    assert!(outer[0] > 130 && outer[0] > outer[1] + 70, "artwork reaches outer grooves: {outer:?}");
+    let phase = |host:&mut Headless| host.ctx.get::<(f32,f64)>(Id::new("picture-disc")).0;
+    let start = phase(&mut host);
+    Arc::make_mut(&mut bar.0.audio).paused = false;
+    for _ in 0..9 { host.step(&mut bar, 0.05, &[]); }
+    let after = host.pixels();
+    let red = sample(&after,x,y);
+    assert!(red[0] > red[1] + 70, "rotation moves red artwork into top-right quadrant: {red:?}");
+    assert!((phase(&mut host) - start - 1.5705).abs() < 0.06, "approximately 33.3 rpm");
+    Arc::make_mut(&mut bar.0.audio).paused = true;
+    let pause = phase(&mut host);
+    host.step(&mut bar, 0.05, &[]);
+    assert_eq!(phase(&mut host),pause);
+    host.step(&mut bar, 0.05, &[]);
+    assert_eq!(phase(&mut host),pause);
+    Arc::make_mut(&mut bar.0.audio).paused = false;
+    host.ctx.theme.reduce_motion = true;
+    host.step(&mut bar, 0.05, &[]);
+    assert_eq!(phase(&mut host),pause);
+    host.ctx.theme.reduce_motion = false;
+    host.step(&mut bar, 0.05, &[E::Focus(false)]);
+    assert_eq!(phase(&mut host),pause);
+    host.step(&mut bar, 0.05, &[E::Focus(true)]);
+    assert!(phase(&mut host)>pause);
+    for width in [340., 400., 559., 560., 620., 739., 740., 1040.] {
+        bar.1 = width;
+        host.step(&mut bar,0.05,&[]);
+        let cover = find_cover(&host);
+        let target = if width < 560. { 48. } else if width < playback::COMPACT_BAR { 96. } else { 68. };
+        assert!((cover.width()-target).abs()<0.1,"cover width at {width}: {cover:?}");
+        let find = |s:&str| host.ctx.access_nodes().iter().find(|n| n.label==s).map(|n|n.rect).unwrap();
+        assert!(find("Volume").width() >= 32., "volume control at {width}");
+        for label in ["Lyrics","Queue","Devices","More controls"] { let _ = find(label); }
+    }
+    let png = image::RgbaImage::from_raw(1060,140,after).unwrap();
+    png.save(base.join("picture-disc-preview.png")).unwrap();
+    // The existing black record remains unchanged and uses the small label.
+    let vars = std::collections::BTreeMap::from([("player-cover".to_owned(), "record".to_owned())]);
+    css::set_active(css::from_vars(std::iter::once(&vars)));
+    host.step(&mut bar, 0.05,&[]);
+    assert!((find_cover(&host).width()-48.).abs()<0.1);
+    css::set_active(Default::default());
+    host.step(&mut bar, 0.05,&[]);
+    let stock = find_cover(&host);
+    assert!(stock.width() > 68., "disabled extension restores original full cover");
 }

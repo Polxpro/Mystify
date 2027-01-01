@@ -86,6 +86,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
         run: |
+          if find files -maxdepth 1 -iname '*stopify*' | grep -q .; then
+            echo "::error::Refusing to upload legacy Stopify binaries. Only Mystify release artifacts are allowed."
+            exit 1
+          fi
           (cd files && sha256sum -c SHA256SUMS.txt)
           tail -n +2 RELEASE_NOTES.md > notes.md
           # GitHub adds the list of merged pull requests and the link to all changes, once there is

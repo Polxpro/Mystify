@@ -1,5 +1,7 @@
-//! How lyrics are read: kana over Japanese kanji, and Latin letters for Japanese, Korean and
-//! Chinese. All of it is worked out here, the lyrics are sent nowhere.
+//! How lyrics are read: kana over Japanese kanji, and Latin letters for Japanese, Korean,
+//! Chinese, and Indian scripts (Hindi/Devanagari, Punjabi, Bengali, Gujarati, Odia, Tamil,
+//! Telugu, Kannada, Malayalam). All of it is worked out here, the lyrics are sent nowhere.
+mod indic;
 mod japanese;
 mod latin;
 
@@ -30,7 +32,7 @@ fn hangul(c: char) -> bool {
 pub fn wanted<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> (bool, bool) {
     let any = |of: fn(char) -> bool| lines.clone().any(|l| l.contains(of));
     let (kanji, kana) = (any(kanji), any(kana));
-    (kanji && kana, kanji || kana || any(hangul))
+    (kanji && kana, kanji || kana || any(hangul) || any(indic::is_indic))
 }
 /// Reads every line. This takes a moment, so it belongs on a thread of its own.
 pub fn read(lines: &[String]) -> Vec<LineReading> {
@@ -38,7 +40,9 @@ pub fn read(lines: &[String]) -> Vec<LineReading> {
     let japanese = lines.iter().any(|l| l.contains(kana)).then(japanese::Dictionary::open).flatten();
     let pinyin = (japanese.is_none() && lines.iter().any(|l| l.contains(kanji))).then(latin::Pinyin::open).flatten();
     let line = |l: &String| {
-        if l.contains(hangul) {
+        if l.contains(indic::is_indic) {
+            LineReading { roman: indic::romanize(l), ..Default::default() }
+        } else if l.contains(hangul) {
             LineReading { roman: latin::korean(l), ..Default::default() }
         } else if let (Some(d), true) = (&japanese, l.contains(|c| kana(c) || kanji(c))) {
             let tokens = d.split(l);

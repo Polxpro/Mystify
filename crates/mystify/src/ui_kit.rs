@@ -1,6 +1,7 @@
 use super::*;
 use rust_glass::paint::Painter;
 use std::{borrow::Cow, hash::Hash};
+use crate::model::BackgroundMotionStyle;
 pub const WHITE: Color = Color::hex(0xfaf9ff);
 pub const MUTED: Color = Color::hex(0xb9b7cb);
 pub const FAINT: Color = Color::hex(0x9896af);
@@ -77,6 +78,10 @@ impl Look {
         ctx.theme.glass_tint = self.tint;
         ctx.theme.flat = css::spotify().then(|| css::active().popup.unwrap_or(Color::hex(0x282828)));
     }
+}
+/// What marks a surface on the panel: white, or black in a light theme.
+pub fn tone(alpha: f32) -> Color {
+    if css::light() { Color::black(alpha * 0.8) } else { Color::white(alpha) }
 }
 pub fn glow(ctx: &mut Context) -> ImageId {
     const N: usize = 128;
@@ -221,25 +226,26 @@ pub fn fitted(ui: &mut Ui, s: &str, style: &TextStyle, w: f32) -> Option<std::rc
     if ui.layout_text(s, style).size.x <= w + 0.05 {
         return None;
     }
-    let id = Id::new(("fit", s, style.size.to_bits(), style.weight, w.to_bits()));
-    Some(ui
-        .ctx
-        .try_get::<std::rc::Rc<String>>(id)
-        .unwrap_or_else(|| {
-            let (mut low, mut high) = (0, s.chars().count());
-            while low < high {
-                let n = (low + high).div_ceil(2);
-                let t = format!("{}…", s.chars().take(n).collect::<String>());
-                if ui.layout_text(&t, style).size.x <= w.floor() {
-                    low = n
-                } else {
-                    high = n - 1
-                }
-            }
-            let t = std::rc::Rc::new(format!("{}…", s.chars().take(low).collect::<String>()));
-            ui.ctx.set(id, t.clone());
-            t
-        }))
+    let rev = ui.ctx.text.font_revision();
+    let id = Id::new(("fit", rev, s, style.size.to_bits(), style.weight, w.to_bits()));
+    if let Some(cached) = ui.ctx.try_get::<std::rc::Rc<String>>(id) {
+        if ui.layout_text(&cached, style).size.x <= w + 0.5 {
+            return Some(cached);
+        }
+    }
+    let (mut low, mut high) = (0, s.chars().count());
+    while low < high {
+        let n = (low + high).div_ceil(2);
+        let t = format!("{}…", s.chars().take(n).collect::<String>());
+        if ui.layout_text(&t, style).size.x <= w.floor() {
+            low = n
+        } else {
+            high = n - 1
+        }
+    }
+    let t = std::rc::Rc::new(format!("{}…", s.chars().take(low).collect::<String>()));
+    ui.ctx.set(id, t.clone());
+    Some(t)
 }
 fn draw_text(ui: &mut Ui, a: Rect, s: &str, size: f32, weight: Weight, c: Color, mid: bool) {
     if s.is_empty() || a.width() < 4. || !a.intersects(&ui.clip) {
@@ -254,11 +260,14 @@ fn draw_text(ui: &mut Ui, a: Rect, s: &str, size: f32, weight: Weight, c: Color,
     } else {
         a.left()
     };
+    let old_clip = ui.clip;
+    ui.clip = old_clip.intersect(rect(a.left(), old_clip.top(), a.width(), old_clip.height()));
     ui.painter().text(
         vec2(x.round(), (a.center().y - l.size.y * 0.5).round()),
         &l,
         c,
-    )
+    );
+    ui.clip = old_clip;
 }
 /// Draws clickable text that highlights and underlines on hover.
 pub fn link_text_ex(
@@ -372,9 +381,9 @@ pub const EXPLICIT_BADGE_ADVANCE: f32 = 17.;
 /// horizontal offset for the following text.
 pub fn explicit_badge(ui: &mut Ui, a: Rect) -> f32 {
     let badge = rect(a.left(), a.center().y - 6.5, 13., 13.);
-    ui.painter().fill(badge, 3., Color::white(0.16));
+    ui.painter().fill(badge, 3., tone(0.16));
     let l = ui.layout_text("E", &TextStyle::new(8.5).weight(Weight::Bold));
-    ui.painter().text(badge.center() - l.size * 0.5 + vec2(0., 0.3), &l, Color::white(0.78));
+    ui.painter().text(badge.center() - l.size * 0.5 + vec2(0., 0.3), &l, tone(0.78));
     EXPLICIT_BADGE_ADVANCE
 }
 
@@ -590,7 +599,7 @@ pub fn draw_bio(
 
 pub fn heading(ui: &mut Ui, s: &str) {
     let a = row(ui, 35.);
-    text(ui, a, s, 22., Weight::Bold, WHITE)
+    text(ui, a, &css::cased(s), 22., Weight::Bold, WHITE)
 }
 pub fn para(ui: &mut Ui, s: &str) {
     note(ui, s, muted_color())
@@ -607,6 +616,30 @@ pub fn hit(ui: &mut Ui, key: impl Hash, a: Rect, label: &str) -> (Response, f32)
 }
 /// [`hit`] that says more about itself than its name.
 pub fn hit_with(ui: &mut Ui, key: impl Hash, a: Rect, describe: impl FnOnce(&mut rust_glass::accessibility::Node)) -> (Response, f32) {
+    let r = button_response(ui, key, a, describe);
+    let t = ui.ctx.animate_bool(r.id.with("hover"), r.hovered, Tuning::SNAP);
+    (r, t)
+}
+
+impl Extras {
+    pub fn row_hover(&self, ctx: &mut Context, id: Id, inside: bool) -> f32 {
+        if self.lighter_animations() {
+            f32::from(inside)
+        } else {
+            ctx.animate_bool(id.with("inside"), inside, Tuning::SNAP)
+        }
+    }
+}
+
+/// Rows and cards paint their own hover, including when a child has the pointer.
+/// Avoid scheduling an unused hover animation on every row the pointer crosses.
+pub fn row_hit(ui: &mut Ui, key: impl Hash, a: Rect, label: &str) -> Response {
+    button_response(ui, key, a, |n| {
+        n.label(label);
+    })
+}
+
+fn button_response(ui: &mut Ui, key: impl Hash, a: Rect, describe: impl FnOnce(&mut rust_glass::accessibility::Node)) -> Response {
     let id = ui.make_id(key);
     let r = ui.interact(id, a, Sense::Click);
     if r.hovered {
@@ -616,11 +649,8 @@ pub fn hit_with(ui: &mut Ui, key: impl Hash, a: Rect, describe: impl FnOnce(&mut
     if let Some(n) = ui.access(id, rust_glass::accessibility::Role::Button, a) {
         describe(n);
     }
-    let t = ui
-        .ctx
-        .animate_bool(id.with("hover"), r.hovered, Tuning::SNAP);
     ui.focus_ring(id, a, 12.);
-    (r, t)
+    r
 }
 pub fn press(ui: &mut Ui, r: &Response) -> f32 {
     ui.ctx
@@ -636,16 +666,16 @@ pub fn surface(ui: &mut Ui, a: Rect, r: f32, t: f32) {
     let op = theme.surface_opacity.unwrap_or(1.0);
     let top = theme
         .surface_bg
-        .unwrap_or_else(|| Color::white(0.105 + t * 0.082))
+        .unwrap_or_else(|| tone(0.105 + t * 0.082))
         .fade(op);
     let bottom = theme
         .surface_bg_bottom
         .or(theme.surface_bg)
-        .unwrap_or_else(|| Color::white(0.05 + t * 0.07))
+        .unwrap_or_else(|| tone(0.05 + t * 0.07))
         .fade(op);
     let border = theme
         .surface_border
-        .unwrap_or_else(|| Color::white(0.105 + t * 0.10))
+        .unwrap_or_else(|| tone(0.105 + t * 0.10))
         .fade(op);
     let mut p = ui.painter();
     p.gradient(a, r, top, bottom, vec2(0.4, 1.));
@@ -686,6 +716,18 @@ pub fn icon(ui: &mut Ui, key: impl Hash, a: Rect, i: Icon, label: &str, on: bool
     icon_hover(ui, key, a, i, label, on, |ui, r| tooltip(ui.ctx, r.id, r.rect, label))
 }
 
+/// A button that opens or closes a side panel. Unlike [`icon`] it has a face of its own at rest,
+/// so it is found without the pointer.
+pub fn side_button(ui: &mut Ui, key: impl Hash, a: Rect, i: Icon, label: &str) -> Response {
+    let (r, h) = hit(ui, key, a, label);
+    let b = a.shrink(press(ui, &r) * 2.);
+    let mut p = ui.painter();
+    p.fill(b, Corner::Capsule, tone(0.14 + 0.12 * h));
+    p.stroke(b, Corner::Capsule, 1., tone(0.16 + 0.12 * h));
+    p.icon(a.center(), a.width().min(a.height()) * 0.58, i, text_color());
+    r
+}
+
 pub fn icon_hover(ui: &mut Ui, key: impl Hash, a: Rect, i: Icon, label: &str, on: bool, hover: impl FnOnce(&mut Ui, &Response)) -> bool {
     let (r, h) = hit(ui, key, a, label);
     let d = press(ui, &r);
@@ -699,7 +741,15 @@ pub fn icon_hover(ui: &mut Ui, key: impl Hash, a: Rect, i: Icon, label: &str, on
         muted = c;
     }
     let c = if i == Icon::Heart { PINK } else { acc };
-    let mode = matches!(i, Icon::Shuffle | Icon::Repeat | Icon::RepeatOne);
+    let mode = matches!(
+        i,
+        Icon::Shuffle
+            | Icon::ShuffleBalanced
+            | Icon::ShuffleFresh
+            | Icon::ShuffleSmart
+            | Icon::Repeat
+            | Icon::RepeatOne
+    );
     let mut p = ui.painter();
     if css::spotify() {
         if mode {
@@ -718,7 +768,7 @@ pub fn icon_hover(ui: &mut Ui, key: impl Hash, a: Rect, i: Icon, label: &str, on
     } else if let Some(hbg) = theme.icon_hover_bg {
         p.fill(b, Corner::Capsule, hbg.fade((h * 0.6 + t * 0.55).min(1.0)));
     } else {
-        p.fill(b, Corner::Capsule, Color::white(h * 0.115 + t * 0.065));
+        p.fill(b, Corner::Capsule, tone(h * 0.115 + t * 0.065));
     }
     let side = a.width().min(a.height());
     let size = match i {
@@ -812,17 +862,17 @@ pub fn pill(ui: &mut Ui, key: impl Hash, a: Rect, s: &str, i: Option<Icon>, on: 
     let c = fg_normal.lerp(fg_active, t).fade(op);
     let base_top = theme
         .button_bg
-        .unwrap_or_else(|| Color::white(0.13 + h * 0.1));
+        .unwrap_or_else(|| tone(0.13 + h * 0.1));
     let base_bottom = theme
         .button_bg_bottom
         .or(theme.button_bg)
-        .unwrap_or_else(|| Color::white(0.065 + h * 0.08));
+        .unwrap_or_else(|| tone(0.065 + h * 0.08));
     let (norm_top, norm_bottom) = if let Some(hov) = theme.button_hover_bg {
         (base_top.lerp(hov, h), base_bottom.lerp(hov, h))
     } else if theme.button_bg.is_some() {
         (
-            base_top.lerp(Color::white(base_top.a), h * 0.18),
-            base_bottom.lerp(Color::white(base_bottom.a), h * 0.18),
+            base_top.lerp(tone(base_top.a), h * 0.18),
+            base_bottom.lerp(tone(base_bottom.a), h * 0.18),
         )
     } else {
         (base_top, base_bottom)
@@ -834,7 +884,7 @@ pub fn pill(ui: &mut Ui, key: impl Hash, a: Rect, s: &str, i: Option<Icon>, on: 
         .unwrap_or(Color::hex(0xd8ceff));
     let border = theme
         .button_border
-        .unwrap_or_else(|| Color::white(0.13 + h * 0.09))
+        .unwrap_or_else(|| tone(0.13 + h * 0.09))
         .fade(op);
     let mut p = ui.painter();
     p.gradient(
@@ -881,13 +931,14 @@ pub fn right(ui: &mut Ui, a: Rect, s: &str, size: f32, weight: Weight, c: Color)
     text(ui, rect(a.right() - w - 0.5, a.top(), w + 1., a.height()), s, size, weight, c)
 }
 
+// Avoid waking the GPU for decorative motion while unfocused or in energy saver.
+fn playback_motion(ctx: &Context) -> bool {
+    ctx.input.focused && !ctx.theme.reduce_motion && ctx.quality != Quality::Low
+}
+
 /// The five bars of the logo mark the current track; they move while it plays.
 pub fn bars(ui: &mut Ui, mid: Vec2, size: f32, playing: bool) {
-    // Pause decorative bar animation when unfocused or in energy saver to avoid continuous GPU wakeups.
-    let moving = playing
-        && ui.ctx.input.focused
-        && !ui.ctx.theme.reduce_motion
-        && ui.ctx.quality != Quality::Low;
+    let moving = playing && playback_motion(ui.ctx);
     if moving {
         ui.ctx.request_repaint_after(Duration::from_millis(100));
     }
@@ -973,7 +1024,7 @@ pub fn section_size() -> f32 {
 }
 pub fn section_title(ui: &mut Ui, s: &str) {
     let a = row(ui, 32.);
-    text(ui, a, s, section_size(), Weight::Bold, WHITE)
+    text(ui, a, &css::cased(s), section_size(), Weight::Bold, WHITE)
 }
 
 /// A small choice in a line of choices. The chosen one is filled.
@@ -981,7 +1032,7 @@ pub fn chip(ui: &mut Ui, key: impl Hash, a: Rect, s: &str, size: f32, on: bool) 
     let (r, h) = hit(ui, key, a, s);
     let d = press(ui, &r);
     let t = ui.ctx.animate_bool(r.id.with("sel"), on, Tuning::SNAP);
-    ui.painter().fill(a.shrink(d), button_corner(), Color::white(0.09 + 0.07 * h).lerp(text_color(), t));
+    ui.painter().fill(a.shrink(d), button_corner(), tone(0.09 + 0.07 * h).lerp(text_color(), t));
     center(ui, a, s, size, Weight::Semibold, text_color().lerp(ink_color(), t));
     r.clicked()
 }
@@ -1014,7 +1065,7 @@ fn placeholder(fallback: Icon) -> (u32, u32) {
     }
 }
 pub fn folder_art(ui: &mut Ui, a: Rect) {
-    ui.painter().fill(a, cover_radius(a.width()), Color::white(0.1));
+    ui.painter().fill(a, cover_radius(a.width()), tone(0.1));
     ui.painter().icon(a.center(), a.width() * 0.44, Icon::Folder, accent_color())
 }
 pub fn spinner(ui: &mut Ui, mid: Vec2, alpha: f32) {
@@ -1027,10 +1078,10 @@ pub fn spinner(ui: &mut Ui, mid: Vec2, alpha: f32) {
             mid + d * 9.,
             mid + d * 16.,
             3.5,
-            Color::white(alpha * (1. - ((tick + 12 - i) % 12) as f32 * 0.073)),
+            tone(alpha * (1. - ((tick + 12 - i) % 12) as f32 * 0.073)),
         )
     }
-    ui.ctx.request_repaint_after(Duration::from_millis(75));
+    ui.ctx.request_repaint_after(Duration::from_millis(if ui.ctx.input.focused { 75 } else { 300 }));
 }
 pub fn sized_spinner(ui: &mut Ui, mid: Vec2, alpha: f32, radius: f32) {
     let tick = (ui.ctx.time * 12.) as usize;
@@ -1042,10 +1093,10 @@ pub fn sized_spinner(ui: &mut Ui, mid: Vec2, alpha: f32, radius: f32) {
             mid + d * (radius * 0.5625),
             mid + d * radius,
             3.5 * radius / 16.,
-            Color::white(alpha * (1. - ((tick + 12 - i) % 12) as f32 * 0.073)),
+            tone(alpha * (1. - ((tick + 12 - i) % 12) as f32 * 0.073)),
         )
     }
-    ui.ctx.request_repaint_after(Duration::from_millis(75));
+    ui.ctx.request_repaint_after(Duration::from_millis(if ui.ctx.input.focused { 75 } else { 300 }));
 }
 /// Luma that all but the brightest twentieth of an RGBA picture stays below.
 fn brightest(rgba: &[u8]) -> f32 {
@@ -1073,13 +1124,159 @@ struct ImageEntry {
 }
 // Base RGBA surfaces, before GPU mipmaps, which add a third. Keep the memory
 // cache compact; older covers reload quickly from the on-disk cover cache.
-const ART_BUDGET: usize = 24 * 1024 * 1024;
-const MAX_ART_IMAGES: usize = 40;
+const ART_BUDGET: usize = 16 * 1024 * 1024;
+const MAX_ART_IMAGES: usize = 36;
 const MAX_PENDING_ART: usize = 32;
-/// Covers are kept no larger than this until one is shown larger. A power of two, because older
-/// GPUs round textures with mipmaps up to one: 640 pixels take as much memory as 1024.
-pub const COVER_PX: u32 = 512;
+/// Covers are kept no larger than this until one is shown larger. Smaller than 512 cuts VRAM by ~44%.
+pub const COVER_PX: u32 = 384;
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum WallpaperMotion {
+    Off,
+    Paused,
+    Playing,
+}
+
+/// Avoid amplifying JPEG noise or inventing a hue for black and white art.
+/// Soft colors get a modest saturation boost. Vivid covers keep their hue.
+pub fn stage_color(rgb: u32) -> Color {
+    let (hue, saturation, value) = Color::hex(rgb).to_hsv();
+    let chroma = saturation * value;
+    if chroma <= 0.02 || value < 0.055 {
+        let gray = 0.025 + value * 0.16;
+        return Color::rgb(gray, gray, gray);
+    }
+    let sat = (saturation * (1. + 0.75 * (1. - saturation))).min(1.);
+    let brightness = (value * 1.22).min(0.42 + 0.24 * sat);
+    Color::from_hsv(hue, sat, brightness)
+}
+
+const WALL_UV: Rect = rect(0.03, 0.06, 0.94, 0.88);
+const WALL_FPS: f64 = 20.;
+/// Seconds until the cover is as large as at first again.
+const WALL_PERIOD: f32 = 60.;
+
+/// The motion of the background: the blurred cover pans and zooms, and lights in the colors of the
+/// song wander over it.
+#[derive(Default)]
+struct Drift {
+    /// Seconds it has moved for. It rests while nothing plays.
+    elapsed: f64,
+    /// The same in steps, so that it stays put when other controls redraw faster.
+    phase: f32,
+    /// When it moved last, unless it rests.
+    last: Option<f64>,
+    /// How much of them shows.
+    shown: f32,
+    color: Option<Color>,
+    style: BackgroundMotionStyle,
+}
+impl Drift {
+    fn step(&mut self, ctx: &mut Context, motion: WallpaperMotion, color: u32, style: BackgroundMotionStyle) {
+        self.style = style;
+        self.shown = ctx.animate_bool(Id::new("background-drift"), motion != WallpaperMotion::Off, Tuning::SMOOTH);
+        let target = Color::hex(color);
+        if motion == WallpaperMotion::Playing && playback_motion(ctx) {
+            // Long gaps count as a short one, as after the mini player.
+            let dt = self.last.replace(ctx.time).map_or(0., |last| (ctx.time - last).clamp(0., 0.1));
+            self.elapsed += dt;
+            self.color = Some(self.color.unwrap_or(target).lerp(target, 1. - (-dt as f32 * 2.5).exp()));
+            match self.style {
+                BackgroundMotionStyle::Classic => {
+                    self.phase = ((self.elapsed * WALL_FPS).floor() / WALL_FPS) as f32;
+                    ctx.request_repaint_after(Duration::from_secs_f64(1. / WALL_FPS));
+                }
+                BackgroundMotionStyle::Fluid => {
+                    self.phase = ((self.elapsed * 30.).floor() / 30.) as f32;
+                    ctx.request_repaint_after(Duration::from_secs_f64(1. / 30.));
+                }
+            }
+        } else {
+            self.last = None;
+            self.color = Some(target)
+        }
+    }
+
+    /// A place between -1 and 1 on a slow path of its own.
+    fn wander(&self, n: f32) -> Vec2 {
+        match self.style {
+            BackgroundMotionStyle::Classic => {
+                vec2((self.phase * (0.21 + n * 0.05) + n * 2.1).sin(), (self.phase * (0.17 + n * 0.04) + n * 1.3).cos())
+            }
+            BackgroundMotionStyle::Fluid => {
+                let speed = 0.14 + n * 0.03;
+                vec2((self.phase * speed + n * 1.57).sin(), (self.phase * (speed * 0.85) + n * 2.35).cos())
+            }
+        }
+    }
+
+    /// The part of the blurred cover to show.
+    fn crop(&self) -> Rect {
+        match self.style {
+            BackgroundMotionStyle::Classic => {
+                let zoom = 0.2 + 0.05 * (1. - (std::f32::consts::TAU * self.phase / WALL_PERIOD).cos());
+                let (size, at) = (WALL_UV.size() * (1. - zoom * self.shown), self.wander(3.));
+                let room = vec2(1., 1.) - size;
+                Rect::from_center_size(
+                    vec2(0.5 + at.x * room.x * 0.45 * self.shown, 0.5 + at.y * room.y * 0.45 * self.shown),
+                    size,
+                )
+            }
+            BackgroundMotionStyle::Fluid => {
+                let breath = 0.08 + 0.03 * (1. - (self.phase * 0.25).cos());
+                let size = WALL_UV.size() * (1. - breath * self.shown);
+                let at = self.wander(0.5);
+                let room = vec2(1., 1.) - size;
+                Rect::from_center_size(
+                    vec2(0.5 + at.x * room.x * 0.25 * self.shown, 0.5 + at.y * room.y * 0.25 * self.shown),
+                    size,
+                )
+            }
+        }
+    }
+
+    fn paint(&self, p: &mut rust_glass::paint::Painter, s: Rect, glow: ImageId, stage: bool) {
+        let Some(color) = self.color.filter(|_| self.shown > 0.002) else { return };
+        let (hue, sat, val) = color.to_hsv();
+        // Keep the moving lights inside the album palette, including neutral gray.
+        let light = |turn: f32, saturation: f32, value: f32| {
+            if stage {
+                Color::from_hsv(hue + turn * sat, saturation.min(sat * 1.15), value.min(val * 1.35))
+            } else {
+                Color::from_hsv(hue + turn, saturation, value)
+            }
+        };
+        match self.style {
+            BackgroundMotionStyle::Classic => {
+                for (n, (x, y, turn, strength)) in
+                    [(0.24, 0.3, -0.07, 0.42), (0.76, 0.42, 0.08, 0.38), (0.5, 0.86, 0., 0.34)].into_iter().enumerate()
+                {
+                    let at = self.wander(n as f32);
+                    let mid = vec2(s.width() * (x + 0.2 * at.x), s.height() * (y + 0.24 * at.y));
+                    let c = light(turn, sat.clamp(0.35, 0.8), 0.9).fade(strength * self.shown);
+                    p.image(Rect::from_center_size(mid, vec2(s.width() * 0.95, s.height() * 1.15)), 0., glow, UV, c);
+                }
+            }
+            BackgroundMotionStyle::Fluid => {
+                let base_sat = sat.clamp(0.45, 0.88);
+                let base_val = val.clamp(0.55, 0.92);
+                let orbs = [
+                    (0.25, 0.25, -0.04, base_sat, base_val, 0.52),
+                    (0.75, 0.35,  0.05, (base_sat * 1.1).min(0.95), (base_val * 1.05).min(0.96), 0.46),
+                    (0.30, 0.78,  0.02, (base_sat * 0.85).max(0.35), base_val * 0.95, 0.44),
+                    (0.72, 0.72, -0.06, base_sat, base_val * 0.72, 0.50),
+                ];
+                for (n, (x, y, turn, orb_sat, orb_val, strength)) in orbs.into_iter().enumerate() {
+                    let at = self.wander(n as f32);
+                    let mid = vec2(s.width() * (x + 0.28 * at.x), s.height() * (y + 0.28 * at.y));
+                    let c = light(turn, orb_sat, orb_val)
+                        .fade(strength * self.shown);
+                    p.image(Rect::from_center_size(mid, vec2(s.width() * 1.45, s.height() * 1.55)), 0., glow, UV, c);
+                }
+            }
+        }
+    }
+}
 #[derive(Default)]
 pub struct Art {
     images: HashMap<String, ImageEntry>,
@@ -1095,6 +1292,8 @@ pub struct Art {
     wall: Option<ImageId>,
     previous: Option<ImageId>,
     since: f64,
+    drift: Drift,
+    has_old: bool,
 }
 fn url_hash(url: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
@@ -1130,8 +1329,13 @@ impl Art {
             && self.pending.len() < MAX_PENDING_ART + usize::from(avatar)
             && !self.images.contains_key(url)
             && !self.pending.contains(url)
-            && self.failed.get(url).is_none_or(|(t, _)| now - t > 60.)
+            && self.failed.get(url).is_none_or(|(t, gone)| !gone && now - t > 60.)
             && self.pending.insert(url.to_owned())
+    }
+
+    pub fn clear_local_failures(&mut self) {
+        self.failed
+            .retain(|u, _| !u.starts_with(mystify_core::local_files::LOCAL_ART_PREFIX));
     }
 
     pub fn preload_avatar(&mut self, ctx: &Context, jobs: &Jobs, art: &ImageSet, quality: ArtworkQuality) {
@@ -1149,10 +1353,32 @@ impl Art {
         }
     }
 
+    /// Borrowed URL lookup for the common case (no allocation when already settled).
+    fn source_ref<'a>(&self, art: &'a ImageSet, side: f32, ppp: f32, quality: ArtworkQuality) -> Option<&'a str> {
+        let px = side * ppp;
+        match quality {
+            ArtworkQuality::Low => art.pick_ref((px / 2.5).ceil().max(1.) as u32),
+            ArtworkQuality::Highest if side > 230. => None,
+            ArtworkQuality::Highest if side > 90. => art.pick_ref(u32::MAX),
+            _ => art.pick_ref((px * 1.3).max(80.) as u32),
+        }
+    }
+
     /// Image, time it appeared and aspect of a cover whose longer side is `side` points. Until the
     /// right file is there, the largest loaded one stands in. A cover that was already visible in
     /// another size appeared at minus infinity, so it does not fade in again.
     fn picture(&mut self, ctx: &Context, jobs: &Jobs, art: &ImageSet, side: f32, quality: ArtworkQuality) -> Option<(ImageId, f64, f32)> {
+        if side * ctx.pixels_per_point * 1.3 <= COVER_PX as f32 {
+            if let Some(url) = self.source_ref(art, side, ctx.pixels_per_point, quality) {
+                if let Some(e) = self.images.get_mut(url) {
+                    if e.born == f64::NEG_INFINITY {
+                        e.old = false;
+                        e.seen = ctx.frame;
+                        return Some((e.id, e.born, e.aspect));
+                    }
+                }
+            }
+        }
         let url = self.source(art, side, ctx.pixels_per_point, quality, ctx.time)?;
         // As in `source`, a picture has to be a bit larger than it is drawn.
         let failed = self.failed.get(&url).is_some_and(|(t, _)| ctx.time - t <= 60.);
@@ -1200,13 +1426,18 @@ impl Art {
         *self = Self::default();
     }
     pub fn trim(&mut self, ctx: &mut Context) {
+        if self.bytes <= ART_BUDGET && self.images.len() <= 24 && !self.has_old {
+            return;
+        }
         loop {
             let full = self.bytes > ART_BUDGET || self.images.len() > MAX_ART_IMAGES;
+            let len = self.images.len();
             let Some(key) = self
                 .images
                 .iter()
                 .filter(|(_, e)| {
-                    (full || e.old)
+                    let idle = len > 24 && ctx.frame.saturating_sub(e.seen) > 180;
+                    (full || e.old || idle)
                         && ctx.frame.saturating_sub(e.seen) > 1
                         && e.blur.is_none_or(|b| Some(b) != self.wall && Some(b) != self.previous)
                 })
@@ -1216,11 +1447,14 @@ impl Art {
                 break;
             };
             let e = self.images.remove(&key).unwrap();
-            self.bytes -= e.bytes;
+            self.bytes = self.bytes.saturating_sub(e.bytes);
             ctx.remove_image(e.id);
             if let Some(blur) = e.blur {
                 ctx.remove_image(blur);
             }
+        }
+        if self.has_old && !self.images.values().any(|e| e.old) {
+            self.has_old = false;
         }
     }
 
@@ -1230,7 +1464,10 @@ impl Art {
         let drop_keys: Vec<String> = self
             .images
             .iter()
-            .filter(|(_, e)| e.blur.is_none_or(|b| Some(b) != self.wall && Some(b) != self.previous))
+            .filter(|(_, e)| {
+                ctx.frame.saturating_sub(e.seen) > 1
+                    && e.blur.is_none_or(|b| Some(b) != self.wall && Some(b) != self.previous)
+            })
             .map(|(k, _)| k.clone())
             .collect();
         for key in drop_keys {
@@ -1242,6 +1479,9 @@ impl Art {
                 }
             }
         }
+        self.images.shrink_to_fit();
+        self.failed.clear();
+        self.failed.shrink_to_fit();
     }
     #[cfg(test)]
     pub fn insert(
@@ -1270,8 +1510,8 @@ impl Art {
                 return ctx.request_repaint();
             }
         };
-        // Spotify skin never draws blurred backdrops, so skip allocating a GPU texture for them.
-        let flat = css::spotify() || backdrop.len() <= 4;
+        // Without a theme that asks for them the Spotify skin never draws blurred backdrops, so skip allocating a GPU texture for them.
+        let flat = (css::spotify() && !css::backdrop()) || backdrop.len() <= 4;
         let size = bytes.len() + if flat { 0 } else { backdrop.len() };
         self.failed.remove(&u);
         if let Some(e) = self.images.get_mut(&u) {
@@ -1360,7 +1600,17 @@ impl Art {
         true
     }
     /// `light` is the brightest the picture may get behind text, from 0 to 255.
-    pub fn wallpaper(&mut self, ctx: &mut Context, art: Option<&ImageSet>, g: ImageId, color: u32, light: f32) {
+    pub fn wallpaper(
+        &mut self,
+        ctx: &mut Context,
+        art: Option<&ImageSet>,
+        g: ImageId,
+        color: u32,
+        light: f32,
+        motion: WallpaperMotion,
+        style: BackgroundMotionStyle,
+        stage: bool,
+    ) {
         let id = art.and_then(|art| {
             urls(art).find_map(|u| {
                 self.images.get_mut(&*u).and_then(|e| {
@@ -1390,24 +1640,26 @@ impl Art {
             self.previous = None
         }
         let theme = css::active();
-        let solid_custom_bg = theme.has_custom_bg()
-            && theme.bg_top.map_or(true, |c| c.a >= 0.99)
-            && theme.bg_bottom.map_or(true, |c| c.a >= 0.99);
-        let wall_alpha = match theme.wallpaper_opacity {
-            Some(op) => op.clamp(0., 1.),
-            None if solid_custom_bg => 0.,
-            None => 1.,
-        };
+        let wall_alpha = theme.artwork_opacity();
         if theme.has_custom_bg()
             || self.wall.is_none()
             || (self.previous.is_none() && t < 1.)
             || wall_alpha < 0.999
         {
-            background(ctx, g, color)
+            if stage && !theme.has_custom_bg() {
+                let screen = ctx.screen;
+                ctx.background().gradient(screen, 0., Color::hex(color), Color::BLACK, vec2(0., 1.));
+            } else {
+                background(ctx, g, color)
+            }
         }
+        // A theme with a glow of its own keeps that color.
+        let own = theme.bg_glow.map(|c| if c.a > 0.001 { c.to_hex() } else { 0 });
+        let motion = if own == Some(0) { WallpaperMotion::Off } else { motion };
+        self.drift.step(ctx, motion, own.unwrap_or(color), style);
         let s = ctx.screen;
         let mut p = ctx.background();
-        let uv = rect(0.03, 0.06, 0.94, 0.88);
+        let uv = self.drift.crop();
         if wall_alpha > 0.001 {
             if let Some(old) = self.previous {
                 p.image(
@@ -1427,13 +1679,22 @@ impl Art {
                     Color::white(t * t * (3. - 2. * t) * wall_alpha),
                 )
             }
+        }
+        self.drift.paint(&mut p, s, g, stage && own.is_none());
+        if wall_alpha > 0.001 {
             if self.wall.is_some() || self.previous.is_some() {
                 let ov = theme.bg_overlay_opacity.unwrap_or(1.);
+                let shade = if stage { Color::BLACK } else { Color::hex(0x080714) };
+                // Dark text needs a light veil.
+                if let Some(paper) = theme.bg_top.filter(|_| css::backdrop() && css::light()) {
+                    p.fill(s, 0., paper.fade(0.62 * wall_alpha * ov));
+                    return;
+                }
                 p.gradient(
                     s,
                     0.,
-                    Color::hex(0x080714).fade(0.48 * wall_alpha * ov),
-                    Color::hex(0x080714).fade(0.75 * wall_alpha * ov),
+                    shade.fade(0.48 * wall_alpha * ov),
+                    shade.fade((if stage { 0.84 } else { 0.75 }) * wall_alpha * ov),
                     vec2(-0.14, 1.),
                 );
                 drop(p);
@@ -1441,25 +1702,19 @@ impl Art {
                 let bright = self.images.values().filter(|e| e.blur == self.wall).map(|e| e.light).fold(0., f32::max);
                 let bright = ctx.animate(Id::new("wall-light"), bright, Tuning::SMOOTH);
                 let veil = |kept: f32| {
-                    Color::hex(0x080714)
+                    shade
                         .fade((1. - light / (bright * kept).max(1.)).clamp(0., 1.) * wall_alpha * ov)
                 };
                 ctx.background().gradient(s, 0., veil(0.52), veil(0.25), vec2(-0.14, 1.))
             }
         }
     }
-    /// Mini player may reuse an image already present in the ordinary cover
-    /// cache. A cache miss is deliberately a fallback, not an extra request.
-    pub(crate) fn cached_mini_cover(&mut self, ui: &mut Ui, a: Rect, art: &ImageSet) -> bool {
-        let Some(source) = art.sources.iter().filter(|s| self.images.contains_key(&s.url))
-            .max_by_key(|s| s.width.or(s.height).unwrap_or(0)) else {
+    /// Use the normal request queue even when the main window isn't drawing covers.
+    pub(crate) fn mini_cover(&mut self, ui: &mut Ui, a: Rect, jobs: &Jobs, art: &ImageSet, quality: ArtworkQuality) -> bool {
+        let Some((id, _, aspect)) = self.picture(ui.ctx, jobs, art, a.width().max(a.height()), quality) else {
             return false;
         };
-        let Some(entry) = self.images.get_mut(&source.url) else {
-            return false;
-        };
-        entry.seen = ui.ctx.frame;
-        let ratio = entry.aspect.max(0.01);
+        let ratio = aspect.max(0.01);
         let target = (a.width() / a.height().max(1.)).max(0.01);
         let uv = if ratio > target {
             let w = target / ratio;
@@ -1468,7 +1723,7 @@ impl Art {
             let h = ratio / target;
             rect(0., (1. - h) * 0.5, 1., h)
         };
-        ui.painter().image(a, 0., entry.id, uv, WHITE);
+        ui.painter().image(a, 0., id, uv, Color::WHITE);
         true
     }
     pub fn color(&self, art: &ImageSet) -> Option<u32> {
@@ -1480,13 +1735,19 @@ impl Desk {
     pub fn set_artwork(&mut self, ctx: &mut Context, quality: ArtworkQuality) {
         self.extra.artwork = quality;
         self.art.images.values_mut().for_each(|e| e.old = true);
+        self.art.has_old = true;
         self.art.trim(ctx);
         self.save();
         ctx.request_repaint()
     }
 
     pub fn cover(&mut self, ui: &mut Ui, a: Rect, art: &ImageSet, round: bool, fallback: Icon) {
-        self.cover_ex(ui, a, art, round, fallback, false, 1., 0.)
+        self.cover_ex(ui, a, art, round, fallback, false, 1., 0., 0.)
+    }
+
+    /// Full-bleed, circular artwork using the normal cover cache and GPU UV rotation.
+    pub fn cover_rotated(&mut self, ui: &mut Ui, a: Rect, art: &ImageSet, fallback: Icon, angle: f32) {
+        self.cover_ex(ui, a, art, true, fallback, false, 1., 0., angle)
     }
 
     /// Cover art drawn without UV cropping (used for flip/squash transitions)
@@ -1501,31 +1762,40 @@ impl Desk {
         alpha_mul: f32,
         shade: f32,
     ) {
-        self.cover_ex(ui, a, art, round, fallback, true, alpha_mul, shade)
+        self.cover_ex(ui, a, art, round, fallback, true, alpha_mul, shade, 0.)
     }
 
     pub fn preview_picture(&mut self, ui: &mut Ui, view: &ArtworkPreview, dest: Rect, t: f32) -> Rect {
-        // Request one size for the whole animation, even while the frame grows.
-        let loaded = self.art.picture(ui.ctx, &self.jobs, &view.art, dest.width(), self.extra.artwork);
+        // Request one crisp size for the whole lightbox so zooming never swaps textures mid-drag.
+        let request_side = dest.width().max(dest.height()).max(640.);
+        let loaded = self.art.picture(ui.ctx, &self.jobs, &view.art, request_side, self.extra.artwork);
         let aspect = loaded.map_or(1., |(_, _, ratio)| ratio.max(0.01));
         let fit = |area: Rect| Rect::from_center_size(area.center(),
             vec2(area.width().min(area.height() * aspect), area.height().min(area.width() / aspect)));
         let start = if view.gallery { fit(view.source) } else { view.source };
-        let frame = start.lerp(&fit(dest), t);
+        let base_frame = start.lerp(&fit(dest), t);
+        let tilt = if ui.ctx.theme.reduce_motion { Vec2::ZERO } else { view.tilt * t };
+        let lift = if view.dragging && !ui.ctx.theme.reduce_motion { 1.012 } else { 1.0 };
+        let frame = base_frame.scale_from_center(lift, lift).translate(tilt);
         let radius = if view.round { start.width() * 0.5 } else { cover_radius(start.width()) };
         let corner = radius + (14. - radius) * t;
         let mut p = ui.painter();
-        p.shadow(frame, corner, 26., Color::black(0.52 * t));
+        let shadow_shift = vec2(-tilt.x * 0.35, -tilt.y * 0.35);
+        p.shadow(frame.translate(shadow_shift), corner, 28., Color::black(0.56 * t));
         if let Some((id, _, _)) = loaded {
-            let ratio = frame.width() / frame.height();
-            let w = (ratio / aspect).min(1.);
-            let h = (aspect / ratio).min(1.);
-            p.image(frame, corner, id, rect((1. - w) * 0.5, (1. - h) * 0.5, w, h), WHITE);
+            let zoom = 1.0 + (view.zoom - 1.0) * t;
+            let uv = pages::artwork_uv(frame, aspect, zoom, view.pan * t);
+            p.image(frame, corner, id, uv, WHITE);
+            if tilt.length() > 0.4 {
+                let strength = (tilt.length() / 18.).clamp(0., 1.) * 0.14 * t;
+                let dir = vec2(tilt.x, tilt.y).normalized();
+                p.gradient(frame, corner, Color::white(strength), Color::white(0.), dir);
+            }
         } else {
             p.fill(frame, corner, Color::hex(0x28272f));
             p.icon(frame.center(), 36., Icon::Photo, MUTED);
         }
-        p.stroke(frame, corner, 1., Color::white(0.15 * t));
+        p.stroke(frame, corner, 1., Color::white(0.16 * t));
         frame
     }
 
@@ -1581,6 +1851,7 @@ impl Desk {
         full_uv: bool,
         alpha_mul: f32,
         shade: f32,
+        angle: f32,
     ) {
         if !ui.clip.intersects(&a) || a.width() < 0.5 || a.height() < 0.5 {
             return;
@@ -1629,12 +1900,13 @@ impl Desk {
                 let h = aspect / target;
                 (0., (1. - h) * 0.5, 1., h)
             };
-            p.image(
+            p.image_rotated(
                 a,
                 corner,
                 id,
                 rect(ux, uy, uw, uh),
                 WHITE.fade(alpha.min(1.)),
+                angle,
             )
         }
         if shade > 0.001 {
@@ -1737,6 +2009,105 @@ mod tests {
     }
 
     #[test]
+    fn stage_palette_keeps_blacks_neutral_and_cool_hues_distinct() {
+        for rgb in [0, 0x020103, 0x404040, 0xd1d2d1, 0xffffff] {
+            let c = stage_color(rgb);
+            assert_eq!(c.r, c.g);
+            assert_eq!(c.g, c.b);
+            assert!(c.luma() < 0.2);
+        }
+        assert!(stage_color(0).luma() < 0.03);
+        for rgb in [0x273c59, 0xb7d2c9, 0x8822dc] {
+            let (h, s, _) = Color::hex(rgb).to_hsv();
+            let (hue, saturation, value) = stage_color(rgb).to_hsv();
+            assert!((hue - h).abs() < 0.001);
+            assert!(saturation >= s && value <= 0.67);
+        }
+    }
+
+    #[test]
+    fn album_motion_stays_inside_the_cover_and_limits_redraws() {
+        let mut ctx = Context::new();
+        let mut drift = Drift::default();
+        let mut crop = |time: f64| {
+            ctx.begin_frame(vec2(800., 600.), 1., time, &[]);
+            ctx.input.focused = true;
+            drift.step(&mut ctx, WallpaperMotion::Playing, 0x4080c0, BackgroundMotionStyle::Classic);
+            ctx.end_frame();
+            drift.crop()
+        };
+        (0..100).for_each(|n| { crop(n as f64 / 10.); });
+        let still = crop(9.92);
+        assert_eq!(still, crop(9.94));
+        assert_ne!(still, crop(10.));
+        for tick in 0..1200 {
+            let uv = crop(11. + tick as f64 / 10.);
+            assert!(uv.left() >= 0. && uv.right() <= 1. && uv.top() >= 0. && uv.bottom() <= 1., "{uv:?}");
+        }
+    }
+
+    #[test]
+    fn album_motion_freezes_without_waking_the_window() {
+        use WallpaperMotion::*;
+        let (mut ctx, mut art, cover) = (Context::new(), Art::default(), album());
+        let g = glow(&mut ctx);
+        art.insert(&mut ctx, cover.sources[0].url.clone(), Ok(pixels()));
+        let draw = |ctx: &mut Context, art: &mut Art, time, motion| {
+            ctx.begin_frame(vec2(800., 600.), 1., time, &[]);
+            art.wallpaper(ctx, Some(&cover), g, 0, 54., motion, BackgroundMotionStyle::Classic, false);
+            ctx.end_frame();
+            ctx.repaint_deadline()
+        };
+        ctx.input.focused = true;
+        draw(&mut ctx, &mut art, 0., Off);
+        assert_eq!(draw(&mut ctx, &mut art, 1., Off), None);
+        assert_eq!(draw(&mut ctx, &mut art, 2., Playing), Some(2.05));
+        draw(&mut ctx, &mut art, 2.06, Playing);
+        let elapsed = art.drift.elapsed;
+        assert!(elapsed > 0.);
+        assert_eq!(draw(&mut ctx, &mut art, 3., Paused), None);
+        ctx.input.focused = false;
+        assert_eq!(draw(&mut ctx, &mut art, 4., Playing), None);
+        ctx.input.focused = true;
+        ctx.theme.reduce_motion = true;
+        assert_eq!(draw(&mut ctx, &mut art, 5., Playing), None);
+        ctx.theme.reduce_motion = false;
+        ctx.quality = Quality::Low;
+        assert_eq!(draw(&mut ctx, &mut art, 6., Playing), None);
+        ctx.quality = Quality::Full;
+        // A theme without a glow has nothing to move.
+        css::set_active(css::CustomTheme { bg_glow: Some(Color::TRANSPARENT), ..Default::default() });
+        assert_eq!(draw(&mut ctx, &mut art, 7., Playing), None);
+        css::set_active(Default::default());
+        assert_eq!(draw(&mut ctx, &mut art, 60., Playing), Some(60.05));
+        assert_eq!(art.drift.elapsed, elapsed);
+    }
+    #[test]
+    fn album_motion_keeps_its_position_across_a_cover_change() {
+        let (mut ctx, mut art) = (Context::new(), Art::default());
+        ctx.input.focused = true;
+        let g = glow(&mut ctx);
+        let first = listed(&[("first", Some(300))]);
+        let next = listed(&[("next", Some(300))]);
+        let draw = |ctx: &mut Context, art: &mut Art, cover, time| {
+            ctx.begin_frame(vec2(800., 600.), 1., time, &[]);
+            art.wallpaper(ctx, Some(cover), g, 0, 54., WallpaperMotion::Playing, BackgroundMotionStyle::Classic, false);
+            ctx.end_frame();
+        };
+        art.insert(&mut ctx, first.sources[0].url.clone(), Ok(pixels()));
+        draw(&mut ctx, &mut art, &first, 0.);
+        draw(&mut ctx, &mut art, &first, 0.1);
+        let (old, elapsed) = (art.wall, art.drift.elapsed);
+        draw(&mut ctx, &mut art, &next, 1.);
+        art.insert(&mut ctx, next.sources[0].url.clone(), Ok(pixels()));
+        draw(&mut ctx, &mut art, &next, 2.);
+        assert_eq!(art.previous, old);
+        assert_ne!(art.wall, old);
+        // Both long gaps count as a short step, and nothing starts over.
+        assert!((art.drift.elapsed - elapsed - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
     fn artwork_source_follows_quality_and_scale() {
         use ArtworkQuality::*;
         let art = Art::default();
@@ -1812,6 +2183,7 @@ mod tests {
             tracks: Default::default(),
             show_sort: Default::default(),
             cache: AudioCache::default_dir(),
+            net_online: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
         let (mut ctx, mut art, set) = (Context::new(), Art::default(), album());
         let (small, large, best) = (set.pick(300).unwrap(), set.pick(640).unwrap(), set.best_url().unwrap());
@@ -1828,6 +2200,7 @@ mod tests {
         assert_eq!((id, born), (art.images[&best].id, f64::NEG_INFINITY));
         // After a change to Low the old picture stays until the small one is there.
         art.images.values_mut().for_each(|e| e.old = true);
+        art.has_old = true;
         for _ in 0..3 {
             ctx.frame += 1;
             art.trim(&mut ctx);
@@ -1851,6 +2224,7 @@ mod tests {
             art.insert(&mut ctx, key.into(), Ok(pixels()));
         }
         art.images.values_mut().for_each(|e| e.old = true);
+        art.has_old = true;
         art.images.get_mut("scrolled away").unwrap().seen = 2;
         art.trim(&mut ctx);
         assert_eq!(art.images.keys().collect::<Vec<_>>(), ["visible"]);
@@ -1861,7 +2235,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cover_is_loaded_in_full_once_it_is_shown_large() {
-        let jobs = Jobs { api: ApiClient::new(""), user: String::new(), tx: mpsc::channel().0, woken: Default::default(), limit: Arc::new(tokio::sync::Semaphore::new(0)), tracks: Default::default(), show_sort: Default::default(), cache: AudioCache::default_dir() };
+        let jobs = Jobs { api: ApiClient::new(""), user: String::new(), tx: mpsc::channel().0, woken: Default::default(), limit: Arc::new(tokio::sync::Semaphore::new(0)), tracks: Default::default(), show_sort: Default::default(), cache: AudioCache::default_dir(), net_online: Arc::new(std::sync::atomic::AtomicBool::new(true)) };
         let (mut ctx, mut art, set) = (Context::new(), Art::default(), listed(&[("b273", Some(640))]));
         let url = set.pick(640).unwrap();
         let (quality, side) = (ArtworkQuality::Default, COVER_PX as f32);
@@ -1939,4 +2313,70 @@ mod tests {
         assert_eq!(blocks[1][2].0, " and more.");
         assert_eq!(blocks[2][0].0, "End.");
     }
+
+    #[test]
+    fn trim_idle_keeps_visible_covers_and_drops_offscreen() {
+        let mut ctx = Context::new();
+        let mut art = Art::default();
+        ctx.frame = 10;
+        art.insert(&mut ctx, "visible".into(), Ok((4, 4, vec![0; 64], 0, vec![0; 4])));
+        art.insert(&mut ctx, "stale".into(), Ok((4, 4, vec![0; 64], 0, vec![0; 4])));
+        art.images.get_mut("stale").unwrap().seen = 5;
+        art.trim_idle(&mut ctx);
+        assert!(art.images.contains_key("visible"));
+        assert!(!art.images.contains_key("stale"));
+    }
+
+    #[test]
+    fn fluid_background_steps_at_30_fps_and_crops_gently() {
+        let mut ctx = Context::new();
+        let mut drift = Drift::default();
+        let mut step_at = |time: f64| {
+            ctx.begin_frame(vec2(800., 600.), 1., time, &[]);
+            ctx.input.focused = true;
+            drift.step(&mut ctx, WallpaperMotion::Playing, 0x4080c0, BackgroundMotionStyle::Fluid);
+            ctx.end_frame();
+            (drift.phase, drift.crop())
+        };
+        (0..60).for_each(|n| { step_at(n as f64 / 30.); });
+        let (first_phase, same_crop) = step_at(2.01);
+        let (same_phase, still_crop) = step_at(2.02);
+        assert_eq!(same_phase, first_phase, "phase should stay quantized within a 1/30 s step");
+        assert_eq!(same_crop, still_crop);
+        let (next_phase, next_crop) = step_at(2.05);
+        assert!(next_phase > first_phase, "phase should advance after 1/30 s");
+        assert_ne!(still_crop, next_crop);
+        for tick in 0..300 {
+            let (_, uv) = step_at(3.0 + tick as f64 / 30.);
+            assert!(uv.left() >= 0. && uv.right() <= 1. && uv.top() >= 0. && uv.bottom() <= 1., "{uv:?}");
+            assert!(uv.width() > 0.75 && uv.height() > 0.75, "fluid mode should crop gently: {uv:?}");
+        }
+    }
+
+    #[test]
+    fn fitted_truncates_wide_cjk_title_and_invalidates_on_font_revision() {
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(800., 600.), 1., 0.0, &[]);
+        let title = "白い肌に狂う愛と哀しみの輪舞 (Instrumental)";
+        let style = TextStyle::new(15.).weight(Weight::Semibold);
+        let max_w = 180.;
+        let layer = ctx.layer(Id::new("fit-test"), Order::Background);
+        let short = {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("fit-test"), rect(0., 0., 800., 600.));
+            fitted(&mut ui, title, &style, max_w)
+        };
+        let short = short.expect("long CJK title must be truncated");
+        assert!(short.ends_with('…'));
+        assert!(ctx.text.layout(&short, &style).size.x <= max_w + 0.5);
+        // Changing locale bumps font_revision so fitted recomputes cleanly.
+        let before = ctx.text.font_revision();
+        ctx.text.set_locale("ja-JP");
+        assert!(ctx.text.font_revision() > before);
+        let short2 = {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("fit-test"), rect(0., 0., 800., 600.));
+            fitted(&mut ui, title, &style, max_w).unwrap()
+        };
+        assert!(ctx.text.layout(&short2, &style).size.x <= max_w + 0.5);
+    }
 }
+

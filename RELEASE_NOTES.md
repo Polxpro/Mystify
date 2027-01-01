@@ -1,22 +1,27 @@
-# Mystify 0.7.3
+# Mystify 0.10.7
 
 ## What's new
 
-- **Local files in Spotify playlists:** add PC local files to Spotify playlists via right-click **Add to playlist**, **Create playlist**, or drag-and-drop onto sidebar playlists, reorder or remove them inside playlists, and play matched local files added via Mystify or Spotify Desktop.
-- **Richer local files & lyrics:** reads track/disc tags, folder cover art (`cover.jpg`, `folder.jpg`, etc.), embedded/sidecar local lyrics, bilingual synced lyrics, and Spotify's imported Local Files.
-- **Cleaner Queue & compact sidebar rail:** streamlined the Queue panel (removed stacked buttons and **Resume a session**), replaced the **Recents** tab with **History**, and trimmed the folded sidebar rail into Avatar, Home, and a `⋯` More menu so playlists get more room.
-- **Exact release dates:** albums, singles, EPs, and compilations now display full localized release dates instead of only the year.
-- **Live cache limit slider:** the cache limit now applies immediately across audio, covers, and page cache (no restart needed) with a 7-step slider (`128 MB` to `10 GB`).
-- **UI & reliability fixes:** fixed the Update dialog button and corner styling in the Mystify flat theme (#47), fixed Windows `Alt+Numpad` special-character typing, improved DJ panel opening, and added background playlist refresh.
-
-New in 0.7.2: fixed Russian, Hindi, Chinese, and Japanese font spacing in Windows menus and settings.
+- Added a **Show lyrics preview in Details tab** toggle under **Settings → Audio → Lyrics** (also enabled by Minimal Mode).
+- Fixed song-switch flicker (#247), Spotify profile rate limits (#246), and kept external cover videos playing when unfocused (PR #249).
+- Added customizable keybinds (#251), synced lyrics opacity/glow & CSS hooks (#248), and a built-in local `.lrc` lyrics & tap-to-sync editor (#250).
+- **Lyrics & UI polish:**
+  - **Details tab toggle:** Turn off **Lyrics preview** anytime in **Settings → Audio → Lyrics** to keep the Details tab clean and skip extra lyrics requests.
+  - **Synced lyrics styling (#248):** Tune **Inactive line opacity** and **Active line glow** directly in Settings, or theme with `--lyric-active-color`, `--lyric-inactive-color`, `--lyric-inactive-opacity`, `--lyric-glow-color`, and `--lyric-glow-opacity`.
+  - **Local lyrics & tap-to-sync editor (#250):** Add, paste, or import `.lrc`/`.txt` lyrics for local tracks, tap `Enter` (or **Stamp time**) while playing to sync each line, nudge by `±0.1s`, and save to `<audio>.lrc` (or Mystify's data folder if read-only).
+- **Bug fixes:**
+  - **Song switching (#247):** Faster `~20 ms` fade-out when switching directly to another track, no false stopped-state flash during manual crossfade loading, and duplicate-click protection before track-state checks.
+  - **Profile rate limits (#246):** Sequential, demand-only profile/follower/following fetches, disk caching for visited user profiles, and shared HTTP 429 cooldown with retry backoff.
+  - **External cover videos (PR #249):** Extension cover videos keep playing when Mystify loses window focus while standard Canvas videos retain focus-pause behavior.
+- **Customizable keybinds (#251):** Click any shortcut under **Settings → Controls → Keyboard shortcuts** to rebind it, press `Backspace` to unbind, or `Esc` to cancel; conflicts are cleared automatically and individual or all shortcuts can be reset.
+- **Release cleanup:** Stopped uploading legacy `Stopify-*-Portable.exe` artifacts — releases now upload only `Mystify-*-Setup.exe`, `Mystify-*-Portable.exe`, and `SHA256SUMS.txt` (enforced in both `scripts/package-windows.ps1` and `release.yml`).
 
 ## Downloads
 
 | File | Use it to |
 | --- | --- |
-| `Mystify-0.7.3-Setup.exe` | Install Mystify on Windows 10 or 11 |
-| `Mystify-0.7.3-Portable.exe` | Run Mystify without installing |
+| `Mystify-0.10.7-Setup.exe` | Install Mystify on Windows 10 or 11 |
+| `Mystify-0.10.7-Portable.exe` | Run Mystify without installing |
 | `SHA256SUMS.txt` | Check the SHA-256 hash of each download |
 
 The Windows builds are unsigned. Compare the SHA-256 hash of your download with its entry in `SHA256SUMS.txt` before running it.

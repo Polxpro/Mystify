@@ -251,12 +251,19 @@ impl std::fmt::Debug for Waker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stream {
+    Nv12,
+    Bgra,
+}
+
 pub(crate) struct ImageUpload {
     pub id: ImageId,
     pub w: u32,
     pub h: u32,
     pub rgba: Vec<u8>,
-    pub nv12: Option<std::sync::Arc<Vec<u8>>>,
+    /// Streamed pixels, in the layout `stream` says.
+    pub data: Option<(Stream, std::sync::Arc<Vec<u8>>)>,
 }
 
 /// The state of one window. Every widget reads and writes it.
@@ -287,7 +294,11 @@ pub struct Context {
     pub pixels_per_point: f32,
     /// The zoom in use: the one of the app, as far as the window has room for it.
     pub zoom: f32,
-    /// Color behind everything.
+    /// Multiplier applied to mouse wheel scrolling inside [`ScrollArea`](crate::widgets::ScrollArea).
+    pub scroll_speed: f32,
+    /// Color behind everything. Where the window can be see-through (see
+    /// [`Context::transparent_window`]), an opacity below 1 lets what is behind
+    /// the window show through wherever nothing opaque is painted over it.
     pub clear_color: Color,
     /// How far glass may be simplified to keep up with the display. Windows
     /// start with [`Quality::Auto`](crate::Quality::Auto), which steps down
@@ -330,6 +341,7 @@ pub struct Context {
     repaint: bool,
     relayout: bool,
     light: Spring,
+    light_moving: bool,
     tilt: Vec2,
     scroll_energy: f32,
     toasts: Vec<crate::widgets::toast::ToastState>,
@@ -408,6 +420,7 @@ impl Context {
             screen: Rect::default(),
             pixels_per_point: 1.0,
             zoom: f32::INFINITY,
+            scroll_speed: 1.0,
             clear_color: Color::gray(0.85),
             quality: crate::Quality::Auto,
             cursor: Cursor::Default,
@@ -439,6 +452,7 @@ impl Context {
             repaint: false,
             relayout: false,
             light: Spring::default(),
+            light_moving: false,
             tilt: Vec2::ZERO,
             scroll_energy: 0.0,
             toasts: Vec::new(),
@@ -732,15 +746,16 @@ impl Context {
         self.focus_list.clear();
         self.focus_seen = false;
 
-        // The virtual light stays put, except for device tilt and a hint of
-        // movement while scrolling.
+        // Sample the previous frame's scroll input, as before. Wait until the
+        // draw list is ready to decide whether the light needs another frame.
         let mut target = self.tilt.x + self.scroll_energy * 0.22;
         self.scroll_energy *= (-self.dt * 9.0).exp();
         if self.theme.reduce_motion {
             target = 0.0;
         }
-        if self.light.step(target, Tuning::new(0.55, 1.0), self.dt) {
-            self.repaint = true;
+        self.light_moving = self.light.step(target, Tuning::new(0.55, 1.0), self.dt);
+        if !self.light_moving && self.scroll_energy.abs() * 0.22 < Spring::PRECISION {
+            self.scroll_energy = 0.0;
         }
     }
 
@@ -793,7 +808,15 @@ impl Context {
         order.sort_by_key(|&i| (self.layers[i].order, self.layers[i].z, i));
         self.paint.flatten(&order);
         self.drawn = order;
-        let a = self.light.value;
+        // Only glass samples the light. Its direction is part of the global
+        // damage key, so animating it on a flat page redraws every pixel.
+        let a = if self.paint.data.glasses.is_empty() {
+            self.scroll_energy = 0.0;
+            0.0
+        } else {
+            self.repaint |= self.light_moving;
+            self.light.value
+        };
         let d = &mut self.paint.data;
         d.clear = self.clear_color.to_array();
         d.light = [a.sin(), -a.cos()];
@@ -806,6 +829,16 @@ impl Context {
         // Glyphs drawn before the atlas grew point at the old layout of it.
         if self.text.take_grown() {
             self.relayout = true;
+        }
+    }
+
+    /// Releases transient frame buffers when the window is hidden or minimized.
+    pub fn trim_idle(&mut self) {
+        self.paint.trim_idle();
+        self.drawn.clear();
+        self.drawn.shrink_to_fit();
+        if self.morphs.is_empty() {
+            self.morphs.shrink_to_fit();
         }
     }
 
@@ -1043,6 +1076,13 @@ impl Context {
     /// True when the window uses the CPU rasterizer instead of GPU shaders.
     pub fn software_renderer(&self) -> bool {
         self.paint.software
+    }
+
+    /// Whether the window can be see-through, so that a see-through
+    /// [`Context::clear_color`] shows what is behind it. Only on Linux, where
+    /// the window has rounded corners and the surface takes premultiplied alpha.
+    pub fn transparent_window(&self) -> bool {
+        cfg!(target_os = "linux") && self.paint.transparent
     }
 
     /// Returns a painter for the whole window, behind all widgets.
@@ -1569,7 +1609,7 @@ impl Context {
     pub fn add_image(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> ImageId {
         let id = ImageId(self.next_image);
         self.next_image += 1;
-        self.uploads.push(ImageUpload { id, w: width, h: height, rgba, nv12: None });
+        self.uploads.push(ImageUpload { id, w: width, h: height, rgba, data: None });
         id
     }
 
@@ -1585,7 +1625,25 @@ impl Context {
             self.next_image += 1;
             ImageId(self.next_image - 1)
         });
-        self.uploads.push(ImageUpload { id, w: pitch, h: rows + rows/2, rgba: Vec::new(), nv12: Some(data) });
+        self.uploads.push(ImageUpload { id, w: pitch, h: rows + rows/2, rgba: Vec::new(), data: Some((Stream::Nv12, data)) });
+        Some(id)
+    }
+
+    /// Streams a picture in BGRA order, 8 bits per channel, without creating
+    /// mipmaps. For content that changes all the time and is drawn at about its
+    /// own size. Reuse an ID allocated by this method. Draw it with
+    /// [`Painter::image`](crate::Painter::image).
+    pub fn upload_bgra(&mut self, reuse: Option<ImageId>, width: u32, height: u32,
+                       data: std::sync::Arc<Vec<u8>>) -> Option<ImageId> {
+        if self.paint.software || width == 0 || height == 0 || width > 8192 || height > 8192 ||
+            data.len() != width as usize * height as usize * 4 {
+            return None;
+        }
+        let id = reuse.unwrap_or_else(|| {
+            self.next_image += 1;
+            ImageId(self.next_image - 1)
+        });
+        self.uploads.push(ImageUpload { id, w: width, h: height, rgba: Vec::new(), data: Some((Stream::Bgra, data)) });
         Some(id)
     }
 
@@ -1608,6 +1666,10 @@ impl Context {
     /// Puts `text` on the clipboard.
     pub fn copy_text(&mut self, text: impl Into<String>) {
         self.host_commands.push(HostCommand::Copy(text.into()));
+    }
+    /// Reads plain text from the system clipboard if available.
+    pub fn clipboard_text(&self) -> Option<String> {
+        arboard::Clipboard::new().ok()?.get_text().ok()
     }
 
     /// Returns the size of `text` in one line at `size` points.
@@ -1633,6 +1695,10 @@ impl Context {
     /// Returns `true` if the popup `id` is open.
     pub fn popup_open(&self, id: Id) -> bool {
         self.open_popups.get(&id).copied().unwrap_or(false)
+    }
+    /// Returns `true` if any popup is currently open.
+    pub fn any_popup_open(&self) -> bool {
+        self.open_popups.values().any(|&v| v)
     }
     /// Opens or closes the popup `id`.
     pub fn set_popup(&mut self, id: Id, open: bool) {
@@ -1687,6 +1753,18 @@ mod tests {
         ctx.begin_frame(vec2(200.0, 200.0), 1.0, t, ev);
         f(ctx);
         ctx.end_frame();
+    }
+
+    #[test]
+    fn scrolling_without_glass_keeps_the_light_still() {
+        let mut c = Context::new();
+        frame(&mut c, &[], |_| {});
+        let before = c.paint.data.light;
+        frame(&mut c, &[], |c| c.add_scroll_energy(1.0));
+        frame(&mut c, &[], |_| {});
+        assert_eq!(c.paint.data.light, before);
+        assert_eq!(c.scroll_energy, 0.0);
+        assert!(!c.wants_repaint());
     }
 
     #[test]

@@ -3,22 +3,8 @@ use super::*;
 use std::cell::Cell;
 use menus::Menu;
 
-const SHORTCUTS: [(&str, &str); 18] = [
-    ("Space", "Play or pause"),
-    ("Ctrl ← →", "Previous or next"),
-    ("Shift ← →", "5 seconds back or ahead"),
-    ("Ctrl S", "Shuffle"),
-    ("Ctrl R", "Repeat"),
-    ("Ctrl ↑ ↓", "Volume"),
-    ("M", "Mute"),
-    ("Ctrl K", "Search"),
-    ("Ctrl J", "Jump to current song"),
-    ("Ctrl H", "Listening history"),
-    ("Ctrl Z", "Undo removal or playback change"),
+const FIXED_SHORTCUTS: [(&str, &str); 4] = [
     ("Alt ← →", "Back or forward"),
-    ("L", "Lyrics"),
-    ("Q", "Queue"),
-    ("F11", "Full screen"),
     ("Esc", "Close"),
     ("Ctrl + −", "Zoom"),
     ("Ctrl 0", "Default size"),
@@ -148,8 +134,8 @@ impl Desk {
         if prev_h > 0. {
             let r = rect(start.x, start.y, w, prev_h);
             let mut p = ui.painter();
-            p.fill(r, 16., Color::white(0.028));
-            p.stroke(r, 16., 1., Color::white(0.09));
+            p.fill(r, 16., tone(0.028));
+            p.stroke(r, 16., 1., tone(0.09));
         }
         ui.padded(vec2(14., 12.), |ui| {
             let old = ui.spacing;
@@ -218,7 +204,7 @@ impl Desk {
         }
         ui.space(8.);
         let sep = row(ui, 1.);
-        ui.painter().fill(sep, 0., Color::white(0.08));
+        ui.painter().fill(sep, 0., tone(0.08));
     }
 
     pub fn settings(&mut self, ui: &mut Ui) {
@@ -236,7 +222,9 @@ impl Desk {
         let show = |target: SettingsTab| tab == SettingsTab::All || tab == target;
         if show(SettingsTab::General) {
             self.general_settings(ui);
+            self.features_debloat_settings(ui);
             self.connect_settings(ui);
+            self.discord_settings(ui);
             self.listening_settings(ui);
             self.home_settings(ui);
         }
@@ -277,7 +265,7 @@ impl Desk {
 
     /// A line that shows or hides what belongs to it. Returns whether that is shown.
     pub fn fold(&mut self, ui: &mut Ui, key: &'static str, label: &str, state: &str) -> bool {
-        let open = self.v.unfolded.contains(key);
+        let open = self.v.unfolded.contains(key) || !self.v.settings_find.query.is_empty();
         let b = self.setting_with(ui, label, 110.);
         let a = rect(ui.max_rect.left(), b.top() - 7., ui.available_width(), 48.);
         let (r, h) = hit_with(ui, ("fold", key), a, |n| {
@@ -285,10 +273,10 @@ impl Desk {
         });
         if open {
             let mut p = ui.painter();
-            p.fill(a, 12., Color::white(0.03 + 0.04 * h));
+            p.fill(a, 12., tone(0.03 + 0.04 * h));
             p.stroke(a, 12., 1., accent_color().fade(0.35));
         } else if h > 0.01 {
-            ui.painter().fill(a, 12., Color::white(0.05 * h));
+            ui.painter().fill(a, 12., tone(0.05 * h));
         }
         right(ui, sub(b, 0., 0., b.width() - 30., 34.), state, 13.5, Weight::Medium, if open { accent_color().lerp(WHITE, 0.45) } else { MUTED });
         ui.painter().icon(
@@ -316,6 +304,12 @@ impl Desk {
         let exit = button_width(ui, tr("Sign out"), 14., 32., 118.);
         if let Some(p) = self.pages.get(&Route::Profile).cloned() {
             if let Page::Profile(user) = p.as_ref() {
+                let card = sub(a, 8., 8., a.width() - exit - 40., 78.);
+                let (r, h) = hit(ui, "own-profile", card, tr("Profile"));
+                ui.painter().fill(card, 18., tone(0.06 * h));
+                if r.clicked() {
+                    self.go(Route::User(format!("spotify:user:{}", user.username)));
+                }
                 self.cover(
                     ui,
                     sub(a, 15., 14., 66., 66.),
@@ -368,6 +362,239 @@ impl Desk {
     }
 
     /// The language, and what the window does.
+    /// Language, startup, and window behavior.
+    fn features_debloat_settings(&mut self, ui: &mut Ui) {
+        self.settings_card(
+            ui,
+            "features-debloat",
+            tr("Features & Debloat"),
+            tr("Hide clutter from the main UI and pause unused subsystems to save RAM and CPU"),
+            |this, ui| {
+                let is_minimal = this.extra.features.is_minimal()
+                    && this.extra.no_connect
+                    && !this.extra.canvas
+                    && this.extra.hide_bar_meta
+                    && this.extra.hide_lyrics_preview
+                    && this.extra.compact_header_menu
+                    && !this.extra.discord_rpc;
+                let preset_row = row(ui, 36.);
+                let min_w = button_width(ui, tr("Minimal Mode"), 13., 40., 132.);
+                let rst_w = button_width(ui, tr("Restore defaults"), 13., 40., 148.);
+                if pill(
+                    ui,
+                    "debloat-minimal",
+                    sub(preset_row, 0., 1., min_w, 34.),
+                    tr("Minimal Mode"),
+                    Some(Icon::Sparkles),
+                    is_minimal,
+                ) {
+                    this.extra.features = Features::minimal();
+                    this.extra.no_connect = true;
+                    this.extra.canvas = false;
+                    this.extra.hide_bar_meta = true;
+                    this.extra.hide_lyrics_preview = true;
+                    this.extra.compact_header_menu = true;
+                    this.extra.discord_rpc = false;
+                    this.extra.pitch_semitones = 0.0;
+                    this.player.equalizer().configure(this.extra.eq_config());
+                    this.connect.enable(false);
+                    this.discord.close();
+                    this.extensions.stop_all();
+                    this.mixer.clear_cache();
+                    this.movie.clear(ui.ctx);
+                    this.v.playlist_recs.clear();
+                    this.v.found = Default::default();
+                    this.place_own_sections();
+                    if matches!(this.v.pane, Pane::Friends | Pane::Connect) {
+                        this.v.pane = Pane::None;
+                    }
+                    ui.ctx.set_popup(Desk::pitch_popup_id(), false);
+                    this.save();
+                    ui.ctx.toast(Some(Icon::Check), tr("Minimal Mode enabled"));
+                }
+                if pill(
+                    ui,
+                    "debloat-restore",
+                    sub(preset_row, min_w + 8., 1., rst_w, 34.),
+                    tr("Restore defaults"),
+                    Some(Icon::Repeat),
+                    false,
+                ) {
+                    this.extra.features = Features::default();
+                    this.extra.no_connect = false;
+                    this.extra.hide_bar_meta = false;
+                    this.extra.hide_lyrics_preview = false;
+                    this.extra.compact_header_menu = false;
+                    this.connect.enable(true);
+                    this.v.found = Default::default();
+                    this.place_own_sections();
+                    this.save();
+                    ui.ctx.toast(Some(Icon::Check), tr("Default features restored"));
+                }
+                setting_hint(
+                    ui,
+                    tr("Changes apply immediately to the sidebar, Home, playlists, and player bar, and unload disabled background services."),
+                );
+
+                // --- Main UI & Navigation ---
+                ui.space(4.);
+                let hdr = row(ui, 22.);
+                text(ui, hdr, tr("Main UI & Navigation"), 12., Weight::Bold, accent_color().lerp(WHITE, 0.45));
+                if this.setting_switch(
+                    ui,
+                    tr("Compact header icons (move into profile menu)"),
+                    this.extra.compact_header_menu,
+                ) {
+                    this.extra.compact_header_menu ^= true;
+                    this.save();
+                }
+                if this.setting_switch(
+                    ui,
+                    tr("What's New feed"),
+                    !this.extra.features.disable_whats_new,
+                ) {
+                    this.extra.features.disable_whats_new ^= true;
+                    this.place_own_sections();
+                    this.save();
+                }
+                if this.setting_switch(
+                    ui,
+                    tr("History & stats tab"),
+                    !this.extra.features.disable_history,
+                ) {
+                    this.extra.features.disable_history ^= true;
+                    this.save();
+                }
+                if this.setting_switch(
+                    ui,
+                    tr("Local files tab"),
+                    !this.extra.features.disable_local_files,
+                ) {
+                    this.extra.features.disable_local_files ^= true;
+                    this.save();
+                }
+                if this.setting_switch(
+                    ui,
+                    tr("Quick discover"),
+                    !this.extra.features.disable_quick_discover,
+                ) {
+                    this.extra.features.disable_quick_discover ^= true;
+                    this.save();
+                }
+                if this.setting_switch(
+                    ui,
+                    tr("Podcasts & Audiobooks"),
+                    !this.extra.features.disable_podcasts,
+                ) {
+                    this.extra.features.disable_podcasts ^= true;
+                    this.v.found = Default::default();
+                    this.save();
+                }
+                if this.setting_switch(
+                    ui,
+                    tr("Playlist recommendations"),
+                    !this.extra.features.disable_recommendations,
+                ) {
+                    this.extra.features.disable_recommendations ^= true;
+                    if this.extra.features.disable_recommendations {
+                        this.v.playlist_recs.clear();
+                    }
+                    this.save();
+                }
+
+                // --- Player Bar & Playback ---
+                ui.space(6.);
+                let hdr = row(ui, 22.);
+                text(ui, hdr, tr("Player Bar & Playback"), 12., Weight::Bold, accent_color().lerp(WHITE, 0.45));
+                if this.setting_switch(
+                    ui,
+                    tr("Pitch & Key shifter button"),
+                    !this.extra.features.disable_pitch,
+                ) {
+                    this.extra.features.disable_pitch ^= true;
+                    if this.extra.features.disable_pitch {
+                        this.extra.pitch_semitones = 0.0;
+                        this.player.equalizer().configure(this.extra.eq_config());
+                        ui.ctx.set_popup(Desk::pitch_popup_id(), false);
+                    }
+                    this.save();
+                }
+                if this.setting_switch(
+                    ui,
+                    tr("BPM, key & audio quality in player bar"),
+                    !this.extra.hide_bar_meta,
+                ) {
+                    this.extra.hide_bar_meta ^= true;
+                    this.save();
+                }
+                if this.setting_switch(
+                    ui,
+                    tr("Playlist Mix & BPM/Key analysis"),
+                    !this.extra.features.disable_mix,
+                ) {
+                    this.extra.features.disable_mix ^= true;
+                    if this.extra.features.disable_mix {
+                        this.mixer.clear_cache();
+                    }
+                    this.save();
+                }
+                if this.setting_switch(ui, tr("Canvas in Now Playing"), this.extra.canvas) {
+                    this.extra.canvas ^= true;
+                    if !this.extra.canvas {
+                        this.movie.clear(ui.ctx);
+                    }
+                    this.save();
+                }
+
+                // --- Social, Extensions & Remote ---
+                ui.space(6.);
+                let hdr = row(ui, 22.);
+                text(ui, hdr, tr("Social, Extensions & Remote"), 12., Weight::Bold, accent_color().lerp(WHITE, 0.45));
+                if this.setting_switch(
+                    ui,
+                    tr("Extensions (JavaScript runtime)"),
+                    !this.extra.features.disable_extensions,
+                ) {
+                    this.extra.features.disable_extensions ^= true;
+                    if this.extra.features.disable_extensions {
+                        this.extensions.stop_all();
+                    }
+                    this.save();
+                }
+                if this.setting_switch(
+                    ui,
+                    tr("Friend Activity"),
+                    !this.extra.features.disable_friends,
+                ) {
+                    this.extra.features.disable_friends ^= true;
+                    if this.extra.features.disable_friends && this.v.pane == Pane::Friends {
+                        this.v.pane = Pane::None;
+                    }
+                    this.save();
+                }
+                if this.setting_switch(ui, tr("DJ X"), !this.extra.features.disable_dj) {
+                    this.extra.features.disable_dj ^= true;
+                    this.save();
+                }
+                if this.setting_switch(ui, tr("Spotify Connect"), !this.extra.no_connect) {
+                    this.extra.no_connect ^= true;
+                    this.connect.enable(!this.extra.no_connect);
+                    if this.extra.no_connect && this.v.pane == Pane::Connect {
+                        this.v.pane = Pane::None;
+                    }
+                    this.save();
+                }
+                if this.setting_switch(ui, tr("Discord Rich Presence"), this.extra.discord_rpc) {
+                    this.extra.discord_rpc ^= true;
+                    if !this.extra.discord_rpc {
+                        this.discord.close();
+                    }
+                    this.save();
+                }
+            },
+        );
+    }
+
     fn general_settings(&mut self, ui: &mut Ui) {
         self.settings_card(
             ui,
@@ -394,6 +621,12 @@ impl Desk {
                         this.v.lang_at = ui.ctx.time.max(0.001);
                         this.save();
                         crate::tray::refresh_language();
+                        #[cfg(target_os = "macos")]
+                        {
+                            crate::menubar::init();
+                            crate::now_playing::refresh_language();
+                        }
+                        this.v.last_tray = None;
                         // Spotify's own titles are in the old language.
                         this.pages.retain(|r, _| matches!(r, Route::Profile | Route::Library(_)));
                         this.loading.clear();
@@ -404,6 +637,44 @@ impl Desk {
                 }
                 #[cfg(windows)]
                 this.startup_setting(ui);
+                #[cfg(windows)]
+                this.links_setting(ui);
+                if !this.v.monitors.is_empty() {
+                    let b = this.setting(ui, tr("Startup display"));
+                    let mut choices: Vec<(Option<String>, String)> =
+                        vec![(None, tr("Last used").to_owned())];
+                    for (id, label) in &this.v.monitors {
+                        choices.push((Some(id.clone()), label.clone()));
+                    }
+                    let labels: Vec<&str> = choices.iter().map(|(_, l)| l.as_str()).collect();
+                    let mut idx = this
+                        .extra
+                        .startup_monitor
+                        .as_deref()
+                        .and_then(|saved| {
+                            choices
+                                .iter()
+                                .position(|(id, _)| id.as_deref() == Some(saved))
+                        })
+                        .unwrap_or(0);
+                    let picked = ui.in_rect("startup-display", b, |ui| {
+                        ComboBox::new(&mut idx, &labels)
+                            .width(b.width())
+                            .max_height(260.)
+                            .show(ui)
+                    });
+                    if picked {
+                        let next = choices.get(idx).and_then(|(id, _)| id.clone());
+                        if next != this.extra.startup_monitor {
+                            this.extra.startup_monitor = next;
+                            this.save();
+                        }
+                    }
+                    setting_hint(
+                        ui,
+                        tr("Choose which monitor Mystify opens on, or remember the last window position."),
+                    );
+                }
                 let minimize = this.extra.close_behavior == CloseBehavior::MinimizeToTray;
                 if this.setting_switch(ui, tr("Close button should minimize the Mystify window"), minimize) {
                     this.extra.close_behavior = if minimize { CloseBehavior::Quit } else { CloseBehavior::MinimizeToTray };
@@ -417,6 +688,32 @@ impl Desk {
                         (true, false) => tr("Closing the window quits Mystify."),
                     },
                 );
+                #[cfg(target_os = "macos")]
+                {
+                    let shown = !this.extra.hide_menu_song;
+                    if this.setting_switch(ui, tr("Show the song in the menu bar"), shown) {
+                        this.extra.hide_menu_song = shown;
+                        this.save();
+                    }
+                    setting_hint(ui, tr("Click it for the cover, controls, and lyrics."));
+                    if this.extra.notch || crate::now_playing::has_notch() {
+                        if this.setting_switch(ui, tr("Show the song at the notch"), this.extra.notch) {
+                            this.extra.notch ^= true;
+                            this.save();
+                        }
+                        setting_hint(ui, tr("Move the pointer there for controls and lyrics."));
+                    }
+                    if this.setting_switch(ui, tr("Show the widget on the desktop"), this.extra.desktop_widget) {
+                        this.extra.desktop_widget ^= true;
+                        this.save();
+                    }
+                    setting_hint(ui, tr("Drag it anywhere. It shows the song, lyrics, queue, and playlists while Mystify runs."));
+                    if this.setting_switch(ui, tr("Show the song on the lock screen and screen saver"), this.extra.lock_screen) {
+                        this.extra.lock_screen ^= true;
+                        this.save();
+                    }
+                    setting_hint(ui, tr("Anyone at this Mac can then see the lyrics and control playback."));
+                }
             },
         );
     }
@@ -443,11 +740,16 @@ impl Desk {
                     this.save();
                 }
                 setting_hint(ui, tr(this.extra.audio_quality.detail()));
+                setting_hint(
+                    ui,
+                    tr("Auto picks the best quality available. Lossless prefers FLAC and falls back to 320 kbps; requires Spotify Premium."),
+                );
+                // Always reserve the status row height so skipping songs never shifts the page layout.
+                let a = row(ui, 26.);
                 let format = &this.audio.format_label;
                 let badge = playback::stream_badge(format).filter(|_| this.audio.now_playing.is_some());
                 let display_format = playback::localized_format(format);
                 if let Some(badge) = badge {
-                    let a = row(ui, 26.);
                     let line = tf("Currently playing: {format}", &[("format", &display_format)]);
                     let text_w = ui.ctx.measure(&line, 12.5, Weight::Regular).x;
                     text(
@@ -463,11 +765,6 @@ impl Desk {
                     let b = rect(bx, a.center().y - 10., badge_w, 20.);
                     ui.painter().fill(b, Corner::Capsule, Color::hex(0x3b82f6));
                     center(ui, b, badge, 11., Weight::Semibold, WHITE);
-                } else {
-                    setting_hint(
-                        ui,
-                        tr("Auto picks the best quality available. Lossless prefers FLAC and falls back to 320 kbps; requires Spotify Premium."),
-                    );
                 }
                 if this.setting_switch(ui, tr("Normalize volume"), !this.extra.no_normalize) {
                     this.extra.no_normalize ^= true;
@@ -496,6 +793,16 @@ impl Desk {
                 if this.fold(ui, "equalizer", tr("Equalizer"), if this.extra.eq_enabled { tr("On") } else { tr("Off") }) {
                     this.fold_body(ui, |this, ui| this.equalizer(ui));
                 }
+                let pitch_st = this.extra.pitch_semitones_sanitized();
+                let pitch_status = if pitch_st.abs() >= 0.05 {
+                    let s = format!("{pitch_st:+.1}").replace('-', "−");
+                    format!("{} st", s.trim_end_matches(".0"))
+                } else {
+                    tr("Off").into()
+                };
+                if this.fold(ui, "pitch-shifter", tr("Pitch & Key Shifter"), &pitch_status) {
+                    this.fold_body(ui, |this, ui| this.pitch_shifter(ui));
+                }
             },
         );
     }
@@ -514,7 +821,13 @@ impl Desk {
                     this.save()
                 }
                 if this.extra.crossfade {
-                    this.crossfade_length(ui)
+                    this.crossfade_length(ui);
+                    if this.setting_switch(ui, tr("Crossfade on manual skip"), this.extra.manual_crossfade) {
+                        this.extra.manual_crossfade ^= true;
+                        this.extra.apply_sound(&this.player);
+                        this.save();
+                    }
+                    setting_hint(ui, tr("Also crossfade when you skip tracks or pick another song manually."));
                 }
                 setting_hint(ui, tr("The end of a song fades into the start of the next one."));
                 if this.setting_switch(ui, tr("Gapless playback"), !this.extra.no_gapless) {
@@ -523,6 +836,11 @@ impl Desk {
                     this.save()
                 }
                 setting_hint(ui, tr("Songs follow each other without a pause."));
+                if this.setting_switch(ui, tr("Play only the songs found in a playlist"), !this.extra.search_plays_all) {
+                    this.extra.search_plays_all ^= true;
+                    this.save()
+                }
+                setting_hint(ui, tr("When you search in a playlist, Play and Shuffle use only the songs that match."));
                 let enabled = ui.enabled;
                 if this.audio.context_uri == mystify_core::dj::URI {
                     setting_hint(ui, tr("DJ controls the order of this set. Your playback settings return when you play something else."));
@@ -537,6 +855,47 @@ impl Desk {
     }
 
     /// The phone as a remote control, and the listening history.
+    fn discord_settings(&mut self, ui: &mut Ui) {
+        self.settings_card(
+            ui,
+            "discord",
+            tr("Discord Rich Presence"),
+            tr("Show what you are playing on your Discord profile"),
+            |this, ui| {
+                if this.setting_switch(ui, tr("Enable Discord Rich Presence"), this.extra.discord_rpc) {
+                    this.extra.discord_rpc ^= true;
+                    if !this.extra.discord_rpc {
+                        this.discord.close();
+                    }
+                    this.save();
+                }
+                setting_hint(
+                    ui,
+                    tr("Displays your current song (including Local Files) via local Discord IPC and clears automatically when paused or closed. Seeing both Mystify and Spotify on Discord? Turn off \"Display Spotify as your status\" in Discord → Settings → Connections → Spotify."),
+                );
+                if this.extra.discord_rpc {
+                    let b = this.setting(ui, tr("Discord application ID"));
+                    let r = ui.in_rect("discord-app-id", b, |ui| {
+                        ui.add(
+                            TextEdit::new(&mut this.extra.discord_app_id)
+                                .hint(tr("Default (Mystify)"))
+                                .width(b.width()),
+                        )
+                    });
+                    this.v.editing |= r.focused;
+                    if r.changed() {
+                        this.extra.discord_app_id.retain(|c| c.is_ascii_digit());
+                        this.save();
+                    }
+                    setting_hint(
+                        ui,
+                        tr("Leave blank to use Mystify’s built-in Discord app, or enter a custom Application ID."),
+                    );
+                }
+            },
+        );
+    }
+
     fn connect_settings(&mut self, ui: &mut Ui) {
         self.settings_card(
             ui,
@@ -556,6 +915,13 @@ impl Desk {
                         tr("Open Spotify on your phone, tap the devices button and choose this computer to control Mystify from anywhere."),
                     );
                 }
+                if this.setting_switch(ui, tr("Private session"), this.extra.private_session) {
+                    this.set_private_session(!this.extra.private_session);
+                }
+                setting_hint(
+                    ui,
+                    tr("Pause Spotify listening history, local history, and Discord Rich Presence while active."),
+                );
                 this.history_setting(ui)
             },
         );
@@ -564,7 +930,7 @@ impl Desk {
     fn history_setting(&mut self, ui: &mut Ui) {
         if self.setting_switch(ui, tr("Add what I play to my Spotify history"), !self.extra.no_history) {
             self.extra.no_history ^= true;
-            self.history_log.enable(!self.extra.no_history);
+            self.history_log.enable(!self.extra.no_history && !self.extra.private_session);
             self.save()
         }
         setting_hint(ui, tr("Songs you listen to for at least 30 seconds count for your history, recommendations and Wrapped. Without internet they are sent later."));
@@ -576,18 +942,35 @@ impl Desk {
             ui,
             "appearance",
             tr("Appearance"),
-            tr("Layout, theme, zoom, and track list columns"),
+            tr("Layout, theme, colors, and zoom"),
             |this, ui| {
-                let a = row(ui, skin::cards_height(ui.available_width()));
-                if let Some(skin) = skin::cards(ui, a, this.extra.skin.or(Some(Skin::Glass))) {
-                    this.set_skin(ui.ctx, skin)
+                use skin::Choice;
+                let a = row(ui, skin::cards_height(ui.available_width(), Choice::ALL.len()));
+                let whole = this.whole_theme() || this.v.gallery;
+                let on = if whole { Choice::Themes } else { Choice::Layout(this.extra.skin.unwrap_or_default()) };
+                match skin::cards(ui, a, &Choice::ALL, Some(on)) {
+                    Some(Choice::Layout(skin)) => this.leave_gallery(ui.ctx, skin),
+                    Some(Choice::Themes) => this.v.gallery = true,
+                    None => (),
                 }
-                ui.space(4.);
-                let a = row(ui, 34.);
-                this.v.settings_find.mark(ui, a, tr("Theme"));
-                text(ui, a, tr("Theme"), 15., Weight::Semibold, WHITE);
-                right(ui, a, &this.theme_name(), 14., Weight::Medium, MUTED);
-                this.theme_settings(ui);
+                let searching = !this.v.settings_find.query.is_empty();
+                let head = |this: &mut Self, ui: &mut Ui, label: &str| {
+                    ui.space(4.);
+                    let a = row(ui, 34.);
+                    this.v.settings_find.mark(ui, a, label);
+                    text(ui, a, label, 15., Weight::Semibold, WHITE);
+                    right(ui, a, &this.theme_name(), 14., Weight::Medium, MUTED);
+                };
+                let gallery = whole || searching;
+                if gallery {
+                    head(this, ui, tr("Themes"));
+                    this.theme_gallery(ui);
+                }
+                if !gallery || searching {
+                    head(this, ui, tr("Colors"));
+                    this.theme_settings(ui);
+                }
+                this.background_settings(ui);
                 ui.space(4.);
                 this.zoom_level(ui);
                 // The bar of the other version always reaches over the whole window.
@@ -608,53 +991,50 @@ impl Desk {
                 if this.extra.auto_hide_sidebar {
                     setting_hint(ui, tr("Hides the left sidebar until you move the pointer to the left edge of the window."));
                 }
-                let cols = this.extra.track_columns;
-                let visible = cols.visible_count();
-                let col_state = if visible == 4 { tr("All").to_string() } else { format!("{visible}/4") };
-                if this.fold(ui, "track-columns", tr("Track list columns"), &col_state) {
-                    this.fold_body(ui, |this, ui| {
-                        if this.setting_switch(ui, tr("Album"), !this.extra.track_columns.hide_album) {
-                            this.extra.track_columns.hide_album ^= true;
-                            this.save();
-                        }
-                        if this.setting_switch(ui, tr("Date added"), !this.extra.track_columns.hide_added) {
-                            this.extra.track_columns.hide_added ^= true;
-                            this.save();
-                        }
-                        if this.setting_switch(ui, tr("Plays"), !this.extra.track_columns.hide_plays) {
-                            this.extra.track_columns.hide_plays ^= true;
-                            this.save();
-                        }
-                        if this.setting_switch(ui, tr("Time"), !this.extra.track_columns.hide_time) {
-                            this.extra.track_columns.hide_time ^= true;
-                            this.save();
-                        }
-                        setting_hint(ui, tr("Title and artist are always shown. Optional columns hide automatically when the window is narrow."));
-                    });
-                }
                 if this.setting_switch(ui, tr("Canvas in Now Playing"), this.extra.canvas) {
                     this.extra.canvas ^= true;
                     this.save()
                 }
-                if this.setting_switch(ui, tr("Custom CSS (hot-reload)"), this.extra.custom_css) {
-                    this.extra.custom_css ^= true;
+                if this.setting_switch(
+                    ui,
+                    tr("Hide BPM, key, and audio quality in player bar"),
+                    this.extra.hide_bar_meta,
+                ) {
+                    this.extra.hide_bar_meta ^= true;
                     this.save();
                 }
-                if this.extra.custom_css {
-                    let css_path = css::default_css_path();
-                    setting_hint(
-                        ui,
-                        &tf(
-                            "CSS file: {path}",
-                            &[("path", &css_path.display().to_string())],
-                        ),
-                    );
-                    ui.horizontal(|ui| {
-                        if action(ui, tr("Open folder"), Icon::Folder, false) {
-                            css::open_folder(&css_path);
+                if this.setting_switch(
+                    ui,
+                    tr("Compact top bar (move icons into profile menu)"),
+                    this.extra.compact_header_menu,
+                ) {
+                    this.extra.compact_header_menu ^= true;
+                    this.save();
+                }
+                let css_state = if this.extra.custom_css { tr("On") } else { tr("Off") };
+                if this.fold(ui, "custom-css", tr("Custom CSS"), css_state) {
+                    this.fold_body(ui, |this, ui| {
+                        if this.setting_switch(ui, tr("Custom CSS (hot-reload)"), this.extra.custom_css) {
+                            this.extra.custom_css ^= true;
+                            this.save();
                         }
-                        if action(ui, tr("Open file"), Icon::Pencil, false) {
-                            css::open_file(&css_path);
+                        if this.extra.custom_css {
+                            let css_path = css::default_css_path();
+                            setting_hint(
+                                ui,
+                                &tf(
+                                    "CSS file: {path}",
+                                    &[("path", &css_path.display().to_string())],
+                                ),
+                            );
+                            ui.horizontal(|ui| {
+                                if action(ui, tr("Open folder"), Icon::Folder, false) {
+                                    css::open_folder(&css_path);
+                                }
+                                if action(ui, tr("Open file"), Icon::Pencil, false) {
+                                    css::open_file(&css_path);
+                                }
+                            });
                         }
                     });
                 }
@@ -709,34 +1089,47 @@ impl Desk {
                         ArtworkQuality::Highest => tr("Loads the original of large covers, up to 700 KB each."),
                     },
                 );
-                let b = this.setting(ui, tr("Frame rate limit"));
-                let mut limit = match this.extra.fps_limit {
-                    FpsLimit::Fps60 => 0,
-                    FpsLimit::Fps90 => 1,
-                    FpsLimit::Adaptive => 2,
+                let motion_state = if this.extra.eco {
+                    "30 fps"
+                } else {
+                    match this.extra.frame_limit() {
+                        FpsLimit::Fps60 => tr("60 fps"),
+                        FpsLimit::Fps90 => tr("90 fps"),
+                        FpsLimit::Adaptive => tr("Adaptive"),
+                    }
                 };
-                let fps_labels = [tr("60 fps"), tr("90 fps"), tr("Adaptive")];
-                if ui
-                    .in_rect("fps-limit", b, |ui| {
-                        ui.add(Segmented::new(&mut limit, &fps_labels).width(b.width()))
-                    })
-                    .changed()
-                {
-                    this.extra.fps_limit = match limit {
-                        0 => FpsLimit::Fps60,
-                        1 => FpsLimit::Fps90,
-                        _ => FpsLimit::Adaptive,
-                    };
-                    this.save();
-                }
-                setting_hint(ui, tr("Adaptive follows the display refresh rate."));
-                if this.setting_switch(ui, tr("Energy saver, 30 fps"), this.extra.eco) {
-                    this.extra.eco ^= true;
-                    this.save()
-                }
-                if this.setting_switch(ui, tr("Reduce motion"), this.extra.reduce) {
-                    this.extra.reduce ^= true;
-                    this.save()
+                if this.fold(ui, "perf-motion", tr("Frame rate and motion"), motion_state) {
+                    this.fold_body(ui, |this, ui| {
+                        let b = this.setting(ui, tr("Frame rate limit"));
+                        let mut limit = match this.extra.frame_limit() {
+                            FpsLimit::Fps60 => 0,
+                            FpsLimit::Fps90 => 1,
+                            FpsLimit::Adaptive => 2,
+                        };
+                        let fps_labels = [tr("60 fps"), tr("90 fps"), tr("Adaptive")];
+                        if ui
+                            .in_rect("fps-limit", b, |ui| {
+                                ui.add(Segmented::new(&mut limit, &fps_labels).width(b.width()))
+                            })
+                            .changed()
+                        {
+                            this.extra.fps_limit = Some(match limit {
+                                0 => FpsLimit::Fps60,
+                                1 => FpsLimit::Fps90,
+                                _ => FpsLimit::Adaptive,
+                            });
+                            this.save();
+                        }
+                        setting_hint(ui, tr("Adaptive follows the display refresh rate."));
+                        if this.setting_switch(ui, tr("Energy saver, 30 fps"), this.extra.eco) {
+                            this.extra.eco ^= true;
+                            this.save()
+                        }
+                        if this.setting_switch(ui, tr("Reduce motion"), this.extra.reduce) {
+                            this.extra.reduce ^= true;
+                            this.save()
+                        }
+                    });
                 }
             },
         );
@@ -750,7 +1143,7 @@ impl Desk {
             tr("Lyrics"),
             tr("Size, highlighting, script options, and sync offset"),
             |this, ui| {
-                let b = this.setting(ui, tr("Text size"));
+                let b = this.setting(ui, tr("Side-panel text size"));
                 let lyric_sizes = [tr("Small"), tr("Normal"), tr("Large")];
                 if ui
                     .in_rect("text-size", b, |ui| {
@@ -764,7 +1157,42 @@ impl Desk {
                     this.save();
                     ui.ctx.request_repaint();
                 }
-                setting_hint(ui, tr("Applies to lyrics in the side panel, full-screen player, and mini player. Use Zoom level under Appearance to resize the app."));
+                let b = this.setting(ui, tr("Full-screen text size"));
+                let mut stage_size = this.extra.effective_stage_lyric_size();
+                if ui
+                    .in_rect("stage-text-size", b, |ui| {
+                        ui.add(Segmented::new(&mut stage_size, &lyric_sizes).width(b.width()))
+                    })
+                    .changed()
+                {
+                    this.extra.stage_lyric_size = Some(stage_size);
+                    this.save();
+                    ui.ctx.request_repaint();
+                }
+                setting_hint(ui, tr("Set separate lyrics sizes for the side panel and full-screen player. Use Zoom level under Appearance to resize the app."));
+                let b = this.setting(ui, tr("Lyrics provider"));
+                let mut provider_idx = this.extra.lyrics_provider as usize;
+                let provider_labels = lyrics::LyricsProvider::ALL.map(|p| tr(p.label()));
+                if ui
+                    .in_rect("lyrics-provider", b, |ui| {
+                        ui.add(Segmented::new(&mut provider_idx, &provider_labels).width(b.width()))
+                    })
+                    .changed()
+                {
+                    this.extra.lyrics_provider = lyrics::LyricsProvider::ALL[provider_idx];
+                    lyrics::set_preferred_provider(this.extra.lyrics_provider);
+                    this.pages.retain(|r, _| !matches!(r, Route::Lyrics(_)));
+                    this.errors.retain(|r, _| !matches!(r, Route::Lyrics(_)));
+                    this.save();
+                    if let Some(uri) = this.audio.now_playing.as_ref().map(|t| t.uri.clone()) {
+                        this.reload(Route::Lyrics(uri));
+                    }
+                    ui.ctx.request_repaint();
+                }
+                setting_hint(
+                    ui,
+                    tr("Auto picks the highest-precision source (Spotify, LyricsPlus, lrc.red, LRCLIB). Choosing a provider tries it first and falls back automatically if unavailable."),
+                );
                 let b = this.setting(ui, tr("Highlight"));
                 let mut mode = this.extra.lyric_mode as usize;
                 let modes = LyricMode::ALL.map(|(_, label)| tr(label));
@@ -779,6 +1207,59 @@ impl Desk {
                 if this.setting_switch(ui, tr("Japanese, Korean and Chinese in Latin letters"), this.extra.lyric_latin) {
                     this.extra.lyric_latin ^= true;
                     this.save()
+                }
+                if this.extra.lyric_latin {
+                    let b = this.setting(ui, tr("Romanization text size"));
+                    let mut latin_size = this.extra.lyric_latin_size.unwrap_or(1).min(2);
+                    if ui
+                        .in_rect("latin-text-size", b, |ui| {
+                            ui.add(Segmented::new(&mut latin_size, &lyric_sizes).width(b.width()))
+                        })
+                        .changed()
+                    {
+                        this.extra.lyric_latin_size = Some(latin_size);
+                        this.save();
+                        ui.ctx.request_repaint();
+                    }
+                }
+                if this.setting_switch(ui, tr("Show buttons below the lyrics"), !this.extra.hide_lyric_buttons) {
+                    this.extra.hide_lyric_buttons ^= true;
+                    this.save()
+                }
+                if this.setting_switch(ui, tr("Show lyrics preview in Details tab"), !this.extra.hide_lyrics_preview) {
+                    this.extra.hide_lyrics_preview ^= true;
+                    this.save()
+                }
+                let mut inactive_pct = (this.extra.lyric_inactive_opacity.unwrap_or(0.43) * 100.).round();
+                let op_rect = this.setting(ui, tr("Inactive line opacity"));
+                let op_w = (op_rect.width() - 56.).max(80.);
+                let op_r = ui.in_rect("lyric-inactive-opacity", sub(op_rect, 0., 2., op_w, 32.), |ui| {
+                    ui.add(Slider::new(&mut inactive_pct, 10.0..=80.0).step(1.0).width(op_w).scale(0.59).tint(accent_color()))
+                });
+                right(ui, sub(op_rect, op_rect.width() - 52., 0., 52., 34.), &format!("{inactive_pct:.0}%"), 13., Weight::Medium, MUTED);
+                if op_r.changed() {
+                    this.extra.lyric_inactive_opacity = Some((inactive_pct / 100.).clamp(0.10, 0.80));
+                    if op_r.held {
+                        this.v.color_dirty = true;
+                    } else {
+                        this.save();
+                    }
+                }
+                let mut glow_pct = (this.extra.lyric_active_glow * 100.).round();
+                let gl_rect = this.setting(ui, tr("Active line glow"));
+                let gl_w = (gl_rect.width() - 56.).max(80.);
+                let gl_r = ui.in_rect("lyric-active-glow", sub(gl_rect, 0., 2., gl_w, 32.), |ui| {
+                    ui.add(Slider::new(&mut glow_pct, 0.0..=100.0).step(5.0).width(gl_w).scale(0.59).tint(accent_color()))
+                });
+                let glow_lbl = if glow_pct <= 0.5 { tr("Off").to_owned() } else { format!("{glow_pct:.0}%") };
+                right(ui, sub(gl_rect, gl_rect.width() - 52., 0., 52., 34.), &glow_lbl, 13., Weight::Medium, MUTED);
+                if gl_r.changed() {
+                    this.extra.lyric_active_glow = (glow_pct / 100.).clamp(0.0, 1.0);
+                    if gl_r.held {
+                        this.v.color_dirty = true;
+                    } else {
+                        this.save();
+                    }
                 }
                 let b = this.setting(ui, tr("Timing adjustment"));
                 if icon(
@@ -840,24 +1321,160 @@ impl Desk {
                         },
                     )
                 }
+                let mut speed = this.extra.scroll_speed();
+                let speed_rect = this.setting(ui, tr("Scroll speed"));
+                let slider_w = (speed_rect.width() - 56.).max(80.);
+                let speed_r = ui.in_rect("scroll-speed-slider", sub(speed_rect, 0., 2., slider_w, 32.), |ui| {
+                    ui.add(Slider::new(&mut speed, 0.5..=4.0).step(0.25).width(slider_w).scale(0.59).tint(accent_color()))
+                });
+                let speed_label = if (speed - speed.round()).abs() < 0.01 {
+                    format!("{:.0}x", speed)
+                } else {
+                    format!("{speed:.2}x").trim_end_matches('0').to_string().replace(".x", "x")
+                };
+                right(ui, sub(speed_rect, speed_rect.width() - 52., 0., 52., 34.), &speed_label, 13., Weight::Medium, MUTED);
+                if speed_r.changed() {
+                    this.extra.scroll_speed = (speed * 4.).round() / 4.;
+                    if speed_r.held {
+                        this.v.color_dirty = true;
+                    } else {
+                        this.save();
+                    }
+                }
+                setting_hint(ui, tr("Adjust mouse wheel scroll speed across playlists, libraries, and settings."));
+                if this.setting_switch(ui, tr("Double-click to play songs"), this.extra.double_click_to_play) {
+                    this.extra.double_click_to_play ^= true;
+                    this.save();
+                }
+                setting_hint(ui, tr("Require double-clicking a track row to start playback; single clicks select the row instead."));
                 if cfg!(windows) {
                     if this.setting_switch(ui, tr("Shortcuts in other windows"), this.extra.hotkeys) {
                         this.extra.hotkeys ^= true;
                         this.save()
                     }
                     if this.extra.hotkeys {
-                        let taken = this.hotkeys.as_ref().map(|h| h.taken.join(", ")).filter(|keys| !keys.is_empty());
-                        match taken {
-                            Some(keys) => setting_hint(ui, &tf("Used by another program: {keys}", &[("keys", &keys)])),
-                            None => setting_hint(ui, tr("Ctrl+Alt+Shift with Space plays or pauses, with ← and → changes the track, with ↑ and ↓ the volume")),
+                        let b = this.setting(ui, tr("Global hotkey modifier"));
+                        let mod_labels: Vec<&str> = hotkeys::HotkeyModifier::ALL
+                            .iter()
+                            .map(|m| m.label())
+                            .collect();
+                        let mut mod_idx = this.extra.hotkey_config.modifiers.index();
+                        let picked = ui.in_rect("global-hotkey-mod", b, |ui| {
+                            ComboBox::new(&mut mod_idx, &mod_labels)
+                                .width(b.width())
+                                .show(ui)
+                        });
+                        if picked {
+                            let next = hotkeys::HotkeyModifier::from_index(mod_idx);
+                            if next != this.extra.hotkey_config.modifiers {
+                                this.extra.hotkey_config.modifiers = next;
+                                this.save();
+                            }
+                        }
+                        this.fold_body(ui, |this, ui| {
+                            let mut changed = false;
+                            if this.setting_switch(ui, tr("Playback (Space, ←, →)"), this.extra.hotkey_config.playback) {
+                                this.extra.hotkey_config.playback ^= true;
+                                changed = true;
+                            }
+                            if this.setting_switch(ui, tr("Volume (↑, ↓)"), this.extra.hotkey_config.volume) {
+                                this.extra.hotkey_config.volume ^= true;
+                                changed = true;
+                            }
+                            if this.setting_switch(ui, tr("Like current song (L)"), this.extra.hotkey_config.like) {
+                                this.extra.hotkey_config.like ^= true;
+                                changed = true;
+                            }
+                            if this.setting_switch(ui, tr("Seek ±10 s (, / .)"), this.extra.hotkey_config.seek) {
+                                this.extra.hotkey_config.seek ^= true;
+                                changed = true;
+                            }
+                            if this.setting_switch(ui, tr("Toggle mini player (M)"), this.extra.hotkey_config.mini) {
+                                this.extra.hotkey_config.mini ^= true;
+                                changed = true;
+                            }
+                            if this.setting_switch(ui, tr("Pitch shift ([ / ])"), this.extra.hotkey_config.pitch) {
+                                this.extra.hotkey_config.pitch ^= true;
+                                changed = true;
+                            }
+                            if changed {
+                                this.save();
+                            }
+                        });
+                        let taken = this
+                            .hotkeys
+                            .as_ref()
+                            .map(|h| h.taken.join(", "))
+                            .filter(|keys| !keys.is_empty());
+                        if let Some(keys) = taken {
+                            setting_hint(
+                                ui,
+                                &tf("Used by another program: {keys}", &[("keys", &keys)]),
+                            );
                         }
                     }
                 }
                 if this.fold(ui, "keyboard", tr("Keyboard shortcuts"), "") {
-                    this.fold_body(ui, |_this, ui| {
+                    this.fold_body(ui, |this, ui| {
+                        setting_hint(
+                            ui,
+                            tr("Click a shortcut to rebind, press Backspace to clear, or Esc to cancel."),
+                        );
+                        if this.extra.has_custom_keybinds() {
+                            let bar = row(ui, 34.);
+                            let rst_w = button_width(ui, tr("Reset shortcuts"), 12.5, 28., 136.);
+                            if pill(ui, "reset-all-keybinds", sub(bar, 0., 0., rst_w, 30.), tr("Reset shortcuts"), Some(Icon::Repeat), false) {
+                                this.extra.reset_keybinds();
+                                this.v.capturing_keybind = None;
+                                this.save();
+                            }
+                            ui.space(4.);
+                        }
+                        for action in keybinds::ShortcutAction::ALL {
+                            let a = row(ui, 32.);
+                            let capturing = this.v.capturing_keybind == Some(action);
+                            let custom = this.extra.is_keybind_custom(action);
+                            let bind_text = if capturing {
+                                tr("Press a key…").to_owned()
+                            } else if let Some(kb) = this.extra.keybind(action) {
+                                kb.label()
+                            } else {
+                                tr("Unbound").to_owned()
+                            };
+                            let reset_room = if custom { 34. } else { 0. };
+                            let pill_w = (ui.ctx.measure(&bind_text, 12.5, Weight::Semibold).x + 26.).max(92.);
+                            let label_w = (a.width() - pill_w - reset_room - 12.).max(80.);
+                            text(ui, sub(a, 0., 0., label_w, 32.), tr(action.label()), 13.5, Weight::Regular, WHITE);
+                            if pill(
+                                ui,
+                                ("keybind", action.label()),
+                                sub(a, a.width() - pill_w - reset_room, 2., pill_w, 28.),
+                                &bind_text,
+                                None,
+                                capturing,
+                            ) {
+                                this.v.capturing_keybind = if capturing { None } else { Some(action) };
+                                ui.ctx.request_repaint();
+                            }
+                            if custom && icon(
+                                ui,
+                                ("keybind-reset", action.label()),
+                                sub(a, a.width() - 30., 1., 30., 30.),
+                                Icon::Repeat,
+                                tr("Reset"),
+                                false,
+                            ) {
+                                this.extra.reset_keybind(action);
+                                if capturing {
+                                    this.v.capturing_keybind = None;
+                                }
+                                this.save();
+                            }
+                        }
+                        ui.space(8.);
                         let columns = if ui.available_width() < 540. { 1 } else { 2 };
                         let half = ui.available_width() / columns as f32;
-                        for pair in SHORTCUTS.chunks(columns) {
+                        for pair in FIXED_SHORTCUTS.chunks(columns) {
                             let a = row(ui, 26.);
                             for (n, (key, what)) in pair.iter().enumerate() {
                                 let x = n as f32 * half;
@@ -900,6 +1517,7 @@ impl Desk {
                 let a = row(ui, 22.);
                 let l = clamp(ui, &folder, 12.5, Weight::Regular, (a.width() - 12.).max(40.), 1);
                 ui.painter().text(vec2(a.left() + 12., a.center().y - l.size.y * 0.5), &l, faint_color());
+                this.download_list(ui);
                 if let Some(exp) = this.v.export.as_ref() {
                     let (done, total, current, canceling) =
                         (exp.done, exp.total, exp.current.clone(), exp.canceling);
@@ -957,8 +1575,59 @@ impl Desk {
                     if next != this.prefs.audio_cache_limit_mb {
                         this.prefs.audio_cache_limit_mb = next;
                         this.save();
-                        this.jobs.apply_cache_limit(next * 1024 * 1024);
+                        this.jobs.apply_cache_limits(next * 1024 * 1024, this.cover_cache_limit_bytes());
                     }
+                }
+                let cb = this.setting(ui, tr("Cover cache limit"));
+                let mut cover_idx = cover_cache_limit_index(this.extra.cover_cache_limit_mb.unwrap_or(256));
+                let cover_picked = ui.in_rect("cover-cache-limit", cb, |ui| {
+                    ComboBox::new(&mut cover_idx, &COVER_CACHE_LIMIT_LABELS)
+                        .width(cb.width())
+                        .show(ui)
+                });
+                if cover_picked {
+                    this.extra.cover_cache_limit_mb = Some(COVER_CACHE_LIMITS_MB[cover_idx]);
+                    this.save();
+                    this.jobs.apply_cache_limits(
+                        this.prefs.audio_cache_limit_mb * 1024 * 1024,
+                        this.cover_cache_limit_bytes(),
+                    );
+                }
+                // The cache grows while music plays: measure it again now and then while
+                // its size is shown.
+                if ui.ctx.time - this.v.cache_at >= 10. {
+                    this.v.cache_at = ui.ctx.time;
+                    this.jobs.cache(false);
+                }
+                ui.ctx.request_repaint_after(Duration::from_secs(10));
+                if let Some(bd) = this.v.cache_breakdown {
+                    ui.space(4.);
+                    let hdr = row(ui, 22.);
+                    text(ui, hdr, tr("Storage & Cache"), 13., Weight::Semibold, WHITE);
+                    let audio_mb = format_mb(bd.audio);
+                    let covers_mb = format_mb(bd.covers);
+                    let pages_mb = format_mb(bd.pages);
+                    let downloads_mb = format_mb(bd.downloads);
+                    let history_mb = format_mb(bd.history);
+                    let mut draw_row = |id: &'static str, label: &str, size: &str, clear: bool| -> bool {
+                        let a = row(ui, 28.);
+                        let btn_w = if clear { 64. } else { 0. };
+                        let size_w = 80.;
+                        text(ui, sub(a, 0., 0., (a.width() - btn_w - size_w - 8.).max(60.), 28.), label, 12.5, Weight::Regular, MUTED);
+                        right(ui, sub(a, a.width() - btn_w - size_w - 4., 0., size_w, 28.), size, 12.5, Weight::Medium, WHITE);
+                        clear && outline(ui, id, sub(a, a.width() - btn_w, 2., btn_w, 24.), tr("Clear"))
+                    };
+                    if draw_row("clear-audio-cache", tr("Audio cache"), &audio_mb, true) {
+                        this.jobs.clear_audio_cache();
+                    }
+                    if draw_row("clear-cover-cache", tr("Cover art cache"), &covers_mb, true) {
+                        this.jobs.clear_cover_cache();
+                    }
+                    if draw_row("clear-page-cache", tr("Page cache"), &pages_mb, true) {
+                        this.jobs.clear_page_cache();
+                    }
+                    let _ = draw_row("downloads-size", tr("Offline downloads"), &downloads_mb, false);
+                    let _ = draw_row("history-size", tr("Listening history"), &history_mb, false);
                 }
                 ui.horizontal(|ui| {
                     let size = (this.v.cache_bytes.unwrap_or(0) / 1048576).to_string();
@@ -1036,7 +1705,12 @@ impl Desk {
                 if pill(ui, "copy-debug-info", sub(u, u.width() - debug_w, 2., debug_w, 38.), tr("Copy debug info"), Some(Icon::Copy), false) {
                     this.v.copy_debug_info = true
                 }
-                setting_hint(ui, tr("For bug reports: this build, your system and how playback does. No account, file or song names."));
+                ui.horizontal(|ui| {
+                    if action(ui, tr("Open logs folder"), Icon::Folder, false) {
+                        this.v.open_logs_folder = true;
+                    }
+                });
+                setting_hint(ui, tr("For bug reports: this build, your system, recent errors and any crash summary. No account, file or song names."));
                 setting_hint(ui, tr("PlayPlay resources by SpotiRip-Lossless, CC BY-NC-SA 4.0."));
                 ui.hyperlink(
                     tr("View PlayPlay license"),
@@ -1083,7 +1757,11 @@ impl Desk {
         if r.changed() {
             self.extra.crossfade_length = secs.round() as u8;
             self.extra.apply_sound(&self.player);
-            self.save()
+            if r.held {
+                self.v.color_dirty = true;
+            } else {
+                self.save();
+            }
         }
     }
 
@@ -1092,8 +1770,8 @@ impl Desk {
         let w = ui.available_width();
         let a = row(ui, 98.);
         let mut p = ui.painter();
-        p.fill(a, 12., Color::white(0.052));
-        p.stroke(a, 12., 1., Color::white(0.07));
+        p.fill(a, 12., tone(0.052));
+        p.stroke(a, 12., 1., tone(0.07));
         self.v.settings_find.mark(ui, a, tr("Zoom level"));
         text(ui, sub(a, 15., 12., w - 158., 28.), tr("Zoom level"), 15., Weight::Medium, WHITE);
         let b = sub(a, 14., 48., w - 28., 34.);
@@ -1115,6 +1793,25 @@ impl Desk {
         }
         ui.ctx.access_label(ui.make_id("zoom-reset"), tr("Reset zoom level"));
         setting_hint(ui, tr("50%–300% · Ctrl + plus, minus or scroll to zoom. Ctrl + 0 resets to 100%. A small window limits how far it goes."));
+    }
+
+    #[cfg(windows)]
+    fn links_setting(&mut self, ui: &mut Ui) {
+        let on = match self.links {
+            Some((at, on)) if at.elapsed() < Duration::from_secs(1) => on,
+            _ => {
+                let on = crate::links::offered();
+                self.links = Some((Instant::now(), on));
+                on
+            }
+        };
+        if self.setting_switch(ui, tr("Open Spotify links in Mystify"), on) {
+            if crate::links::offer(!on).is_err() {
+                ui.ctx.toast(Some(Icon::Warning), tr("Couldn’t change Windows settings."));
+            }
+            self.links = None;
+        }
+        setting_hint(ui, tr("Windows then asks which app opens links from Discord, browsers, and other apps. Choose Mystify."));
     }
 
     #[cfg(windows)]
@@ -1153,6 +1850,8 @@ impl Desk {
 
 const CACHE_LIMITS_MB: [u64; 7] = [128, 256, 512, 1024, 2048, 5120, 10240];
 const CACHE_LIMIT_LABELS: [&str; 7] = ["128 MB", "256 MB", "512 MB", "1 GB", "2 GB", "5 GB", "10 GB"];
+const COVER_CACHE_LIMITS_MB: [u64; 4] = [64, 128, 256, 512];
+const COVER_CACHE_LIMIT_LABELS: [&str; 4] = ["64 MB", "128 MB", "256 MB", "512 MB"];
 
 fn cache_limit_index(mb: u64) -> usize {
     CACHE_LIMITS_MB
@@ -1162,9 +1861,50 @@ fn cache_limit_index(mb: u64) -> usize {
         .map_or(2, |(i, _)| i)
 }
 
+fn cover_cache_limit_index(mb: u64) -> usize {
+    COVER_CACHE_LIMITS_MB
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, &v)| v.abs_diff(mb))
+        .map_or(2, |(i, _)| i)
+}
+
+fn format_mb(bytes: u64) -> String {
+    if bytes > 0 && bytes < 1_048_576 {
+        "< 1 MB".to_owned()
+    } else {
+        let mb = bytes as f64 / 1_048_576.0;
+        if mb < 10.0 && bytes > 0 {
+            format!("{mb:.1} MB")
+        } else {
+            format!("{} MB", bytes / 1_048_576)
+        }
+    }
+}
+
+impl Desk {
+    fn cover_cache_limit_bytes(&self) -> u64 {
+        self.extra
+            .cover_cache_limit_mb
+            .unwrap_or(256)
+            .clamp(32, 2048)
+            * 1024
+            * 1024
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn album_animation_is_opt_in_and_persists() {
+        let mut extra: Extras = serde_json::from_str("{}").unwrap();
+        assert!(!extra.moving_background);
+        extra.moving_background = true;
+        let saved = serde_json::to_vec(&extra).unwrap();
+        assert!(serde_json::from_slice::<Extras>(&saved).unwrap().moving_background);
+    }
 
     #[test]
     fn settings_tabs_have_unique_labels_and_default_to_general() {

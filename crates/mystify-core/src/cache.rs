@@ -121,6 +121,23 @@ impl AudioCache {
             .or_else(|| Self::read_entry(&self.data_path(uri), &self.format_path(uri)))
     }
 
+    /// Returns `(format, path)` for a pinned or cached audio file on disk without reading it into RAM.
+    pub fn entry_path(&self, uri: &str) -> Option<(u32, PathBuf)> {
+        let check = |data_path: PathBuf, format_path: PathBuf| -> Option<(u32, PathBuf)> {
+            let meta = fs::metadata(&data_path).ok()?;
+            if !meta.is_file() || meta.len() < 64 {
+                return None;
+            }
+            let format = fs::read_to_string(format_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(1);
+            Some((format, data_path))
+        };
+        check(self.pinned_data_path(uri), self.pinned_format_path(uri))
+            .or_else(|| check(self.data_path(uri), self.format_path(uri)))
+    }
+
     pub fn get(&self, uri: &str) -> Option<(u32, Vec<u8>)> {
         use std::io::Read;
         let (format, mut file) = self.open(uri)?;

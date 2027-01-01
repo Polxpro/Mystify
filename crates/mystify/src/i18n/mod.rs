@@ -20,16 +20,21 @@ pub enum Language {
     Turkish,
     Hindi,
     Chinese,
+    #[serde(rename = "zh-tw")]
+    TraditionalChinese,
     Japanese,
+    Arabic,
 }
 
 impl Language {
     /// The most widely spoken ones first.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::English,
         Self::Chinese,
+        Self::TraditionalChinese,
         Self::Hindi,
         Self::Spanish,
+        Self::Arabic,
         Self::French,
         Self::Portuguese,
         Self::Russian,
@@ -56,7 +61,9 @@ impl Language {
             Self::Turkish => "tr",
             Self::Hindi => "hi",
             Self::Chinese => "zh",
+            Self::TraditionalChinese => "zh-TW",
             Self::Japanese => "ja",
+            Self::Arabic => "ar",
         }
     }
     /// Name shown in the language picker, always in that language.
@@ -74,7 +81,9 @@ impl Language {
             Self::Turkish => "Türkçe",
             Self::Hindi => "हिन्दी",
             Self::Chinese => "简体中文",
+            Self::TraditionalChinese => "繁體中文",
             Self::Japanese => "日本語",
+            Self::Arabic => "العربية",
         }
     }
 
@@ -86,14 +95,18 @@ impl Language {
         Self::ALL.get(i).copied().unwrap_or_default()
     }
 
+    #[cfg(any(not(windows), test))]
     pub fn from_locale(locale: &str) -> Self {
-        let code = locale
+        let base = locale
             .trim()
-            .split(['_', '-', '.', '@'])
+            .split(['.', '@'])
             .next()
             .unwrap_or("")
-            .to_ascii_lowercase();
-        match code.as_str() {
+            .to_ascii_lowercase()
+            .replace('_', "-");
+        let mut parts = base.split('-');
+        let code = parts.next().unwrap_or("");
+        match code {
             "ru" | "be" | "kk" => Self::Russian,
             "pl" => Self::Polish,
             "de" => Self::German,
@@ -104,8 +117,15 @@ impl Language {
             "it" => Self::Italian,
             "tr" => Self::Turkish,
             "hi" => Self::Hindi,
-            "zh" => Self::Chinese,
+            "zh" => {
+                if parts.any(|p| matches!(p, "tw" | "hk" | "mo" | "hant")) {
+                    Self::TraditionalChinese
+                } else {
+                    Self::Chinese
+                }
+            }
             "ja" => Self::Japanese,
+            "ar" => Self::Arabic,
             _ => Self::English,
         }
     }
@@ -133,8 +153,13 @@ impl Language {
                 0x10 => Self::Italian,
                 0x1f => Self::Turkish,
                 0x39 => Self::Hindi,
-                0x04 => Self::Chinese,
+                0x04 => match lang >> 10 {
+                    // Traditional Chinese: Taiwan (0x01), Hong Kong (0x03), Macau (0x05)
+                    0x01 | 0x03 | 0x05 => Self::TraditionalChinese,
+                    _ => Self::Chinese,
+                },
                 0x11 => Self::Japanese,
+                0x01 => Self::Arabic,
                 _ => Self::English,
             };
         }
@@ -168,22 +193,27 @@ type Catalog = HashMap<String, String>;
 
 fn catalog(lang: Language) -> Option<&'static Catalog> {
     static OPEN: [OnceLock<Catalog>; Language::ALL.len()] = [const { OnceLock::new() }; Language::ALL.len()];
-    let json = match lang {
+    let gz: &'static [u8] = match lang {
         Language::English => return None,
-        Language::Russian => include_str!("ru.json"),
-        Language::Polish => include_str!("pl.json"),
-        Language::German => include_str!("de.json"),
-        Language::Spanish => include_str!("es.json"),
-        Language::Indonesian => include_str!("id.json"),
-        Language::French => include_str!("fr.json"),
-        Language::Portuguese => include_str!("pt.json"),
-        Language::Italian => include_str!("it.json"),
-        Language::Turkish => include_str!("tr.json"),
-        Language::Hindi => include_str!("hi.json"),
-        Language::Chinese => include_str!("zh.json"),
-        Language::Japanese => include_str!("ja.json"),
+        Language::Russian => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/ru.json.gz")),
+        Language::Polish => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/pl.json.gz")),
+        Language::German => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/de.json.gz")),
+        Language::Spanish => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/es.json.gz")),
+        Language::Indonesian => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/id.json.gz")),
+        Language::French => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/fr.json.gz")),
+        Language::Portuguese => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/pt.json.gz")),
+        Language::Italian => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/it.json.gz")),
+        Language::Turkish => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/tr.json.gz")),
+        Language::Hindi => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/hi.json.gz")),
+        Language::Chinese => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/zh.json.gz")),
+        Language::TraditionalChinese => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/zh-tw.json.gz")),
+        Language::Japanese => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/ja.json.gz")),
+        Language::Arabic => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/ar.json.gz")),
     };
-    Some(OPEN[lang.index()].get_or_init(|| serde_json::from_str(json).expect("language catalog")))
+    Some(OPEN[lang.index()].get_or_init(|| {
+        let mut decoder = flate2::read::GzDecoder::new(gz);
+        serde_json::from_reader(&mut decoder).expect("language catalog")
+    }))
 }
 
 static CURRENT: AtomicU8 = AtomicU8::new(0);
@@ -207,7 +237,9 @@ pub fn set(language: Language) {
         Language::Turkish => "tr-TR,tr;q=0.9,en;q=0.8",
         Language::Hindi => "hi-IN,hi;q=0.9,en;q=0.8",
         Language::Chinese => "zh-CN,zh;q=0.9,en;q=0.8",
+        Language::TraditionalChinese => "zh-TW,zh-Hant;q=0.9,zh;q=0.8,en;q=0.7",
         Language::Japanese => "ja-JP,ja;q=0.9,en;q=0.8",
+        Language::Arabic => "ar-SA,ar;q=0.9,en;q=0.8",
     };
     mystify_core::client::set_accept_language(Some(tag.to_string()));
 }
@@ -268,7 +300,7 @@ pub fn subtitle(text: &str) -> String {
 pub fn format_count(n: u64) -> String {
     let text = mystify_core::catalog::format_count(n);
     match current() {
-        Language::English | Language::Hindi | Language::Chinese | Language::Japanese => text,
+        Language::English | Language::Hindi | Language::Chinese | Language::TraditionalChinese | Language::Japanese | Language::Arabic => text,
         // Spanish and Polish leave four-digit numbers ungrouped.
         Language::Spanish | Language::Polish if n < 10_000 => n.to_string(),
         Language::German | Language::Spanish | Language::Indonesian | Language::Portuguese
@@ -280,7 +312,7 @@ pub fn format_count(n: u64) -> String {
 /// The mark between whole numbers and tenths.
 pub fn decimal_mark() -> char {
     match current() {
-        Language::English | Language::Hindi | Language::Chinese | Language::Japanese => '.',
+        Language::English | Language::Hindi | Language::Chinese | Language::TraditionalChinese | Language::Japanese | Language::Arabic => '.',
         _ => ',',
     }
 }
@@ -321,7 +353,7 @@ fn is_iso_release_date(s: &str) -> bool {
 
 fn numeric_date_for(lang: Language, year: Option<i64>, month: u32, day: u32) -> String {
     let mark = match lang {
-        Language::Chinese | Language::Japanese => {
+        Language::Chinese | Language::TraditionalChinese | Language::Japanese => {
             return year.map(|y| format!("{y}/")).unwrap_or_default() + &format!("{month}/{day}");
         }
         Language::Russian | Language::Polish | Language::German | Language::Turkish => '.',
@@ -356,7 +388,7 @@ fn release_date_for(lang: Language, raw: &str, short_month: bool) -> String {
                 let name = if short_month { SHORT } else { FULL }[(m - 1) as usize];
                 format!("{name} {year}")
             }
-            Language::Chinese | Language::Japanese => format!("{year}/{m}"),
+            Language::Chinese | Language::TraditionalChinese | Language::Japanese => format!("{year}/{m}"),
             Language::Russian | Language::Polish | Language::German | Language::Turkish => {
                 format!("{m:02}.{year}")
             }
@@ -417,6 +449,13 @@ mod tests {
         assert_eq!(Language::from_locale("ja_JP"), Language::Japanese);
         assert_eq!(Language::from_locale("pt-BR"), Language::Portuguese);
         assert_eq!(Language::from_locale("zh_CN.UTF-8"), Language::Chinese);
+        assert_eq!(Language::from_locale("zh_TW.UTF-8"), Language::TraditionalChinese);
+        assert_eq!(Language::from_locale("zh-TW"), Language::TraditionalChinese);
+        assert_eq!(Language::from_locale("zh-Hant"), Language::TraditionalChinese);
+        assert_eq!(Language::from_locale("zh_HK.UTF-8"), Language::TraditionalChinese);
+        assert_eq!(Language::from_locale("zh-MO"), Language::TraditionalChinese);
+        assert_eq!(Language::from_locale("zh-Hans"), Language::Chinese);
+        assert_eq!(Language::from_locale("ar_SA.UTF-8"), Language::Arabic);
         assert_eq!(Language::from_locale("sv_SE"), Language::English);
     }
 
@@ -530,6 +569,8 @@ mod tests {
         assert_eq!(release_date_for(Language::German, "2024-11", false), "11.2024");
         assert_eq!(release_date_for(Language::Japanese, "2024-11-08", false), "2024/11/8");
         assert_eq!(release_date_for(Language::Japanese, "2024-11", false), "2024/11");
+        assert_eq!(release_date_for(Language::TraditionalChinese, "2024-11-08", false), "2024/11/8");
+        assert_eq!(release_date_for(Language::TraditionalChinese, "2024-11", false), "2024/11");
         assert_eq!(release_date_for(Language::Spanish, "2024-11-08", false), "08/11/2024");
         assert_eq!(release_date_for(Language::Spanish, "2024-11", false), "11/2024");
         assert_eq!(release_date_for(Language::English, "bad-date", false), "bad-date");

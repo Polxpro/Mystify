@@ -19,6 +19,32 @@ const GAP: f32 = 14.4;
 const TEXT: f32 = 14.4;
 const SMALL: f32 = 12.6;
 const PLAYED: usize = 50;
+/// How long the plays of the account stay as they are while they are shown.
+const PLAYED_FRESH: Duration = Duration::from_secs(60);
+
+/// As much of a song as a list of played ones knows.
+pub fn song(i: &RecentItem) -> Track {
+    Track {
+        uri: i.uri.clone(),
+        title: i.title.clone(),
+        artist_names: i.subtitle.clone(),
+        art: i.art.clone(),
+        color: i.color,
+        playable: true,
+        ..Default::default()
+    }
+}
+
+/// The songs played here and by the account elsewhere, the latest first and each of them once.
+/// The account only knows the day, so what was played here comes first on that day.
+pub fn merge_played(here: &[RecentItem], account: &[RecentItem]) -> Vec<RecentItem> {
+    let mut seen = HashSet::new();
+    let songs = account.iter().filter(|i| i.kind == EntityKind::Track);
+    let mut items: Vec<_> = here.iter().chain(songs).filter(|i| seen.insert(i.uri.as_str())).cloned().collect();
+    let day = |i: &RecentItem| i.added_at.get(..10).unwrap_or_default().to_string();
+    items.sort_by_cached_key(|i| std::cmp::Reverse(day(i)));
+    items
+}
 
 /// Contributors by name with all their roles, the most important first.
 fn credit_rows(c: &TrackCredits) -> Vec<CreditPerson> {
@@ -176,7 +202,7 @@ impl Desk {
             let (r, h) = hit(ui, ("queue-tab", i), a, label);
             let on = ui.ctx.animate_bool(r.id.with("on"), self.v.queue_tab == i as u8, Tuning::SNAP).clamp(0., 1.);
             text(ui, a.expand2(vec2(1., 0.)).translate(vec2(1., 0.)), label, SMALL, Weight::Bold, muted_color().lerp(text_color(), h.max(on)));
-            ui.painter().fill(rect(x, head.top() + 43., w, 1.8), 0.9, SPOTIFY_GREEN.fade(on));
+            ui.painter().fill(rect(x, head.top() + 43., w, 1.8), 0.9, accent_color().fade(on));
             if r.clicked() && self.v.queue_tab != i as u8 {
                 self.v.queue_tab = i as u8;
                 self.v.queue_tab_at = ui.ctx.time
@@ -219,7 +245,9 @@ impl Desk {
                 let b = row(ui, ROW);
                 let (r, h) = hit(ui, "current", b, item_title(&song.uri, &song.title));
                 self.side_row(ui, b, &recent_item_from_track(&song), song.explicit, h, true);
-                self.v.right_targets.push((b, Menu::track(song.clone(), None)));
+                if ui.ctx.input.secondary_clicked && ui.ctx.input.pointer.is_some_and(|p| b.contains(p)) {
+                    self.v.right_targets.push((b, Menu::track(song.clone(), None)));
+                }
                 if r.secondary_clicked || r.clicked() && on_menu(ui, b) {
                     self.popup(ui.ctx, Menu::track(song, None))
                 } else if r.clicked() {
@@ -235,50 +263,52 @@ impl Desk {
             ui.space(12.)
         })
     }
-    /// What was played on this computer, or by the account as long as that is nothing.
-    fn played_view(&mut self, ui: &mut Ui) {
-        let mut items = self.extra.played.clone();
-        if items.is_empty() {
-            let key = Route::Recents(0);
-            self.ensure(&key);
-            if let Some(Page::Recent(r)) = self.pages.get(&key).map(AsRef::as_ref) {
-                items = r.items.iter().filter(|i| i.kind == EntityKind::Track).cloned().collect()
-            }
+    /// What was played on this computer and by the account on others.
+    pub fn played_view(&mut self, ui: &mut Ui) {
+        let key = Route::Recents(0);
+        if !self.loading.contains_key(&key) && self.v.played_asked.is_none_or(|at| at.elapsed() > PLAYED_FRESH) {
+            self.v.played_asked = Some(Instant::now());
+            self.reload(key.clone())
         }
-        let w = ui.available_width() - 2. * ROW_PAD;
+        let account = match self.pages.get(&key).map(AsRef::as_ref) {
+            Some(Page::Recent(r)) => r.items.as_slice(),
+            _ => &[],
+        };
+        let items = merge_played(&self.extra.played, account);
+        let flat = css::spotify();
+        let w = ui.available_width() - if flat { 2. * ROW_PAD } else { 0. };
         ScrollArea::new().id("played").content_width(w).fade(4., 12.).show(ui, |ui| {
-            ui.spacing = 0.;
-            if items.is_empty() {
+            ui.spacing = if flat { 0. } else { 2. };
+            if items.is_empty() && !flat {
+                ui.space(12.);
+                settings::setting_hint(ui, tr("What you play shows up here"))
+            } else if items.is_empty() {
                 side_title(ui, tr("Nothing played yet"), 42.);
                 let a = row(ui, 20.);
                 text(ui, sub(a, ROW_PAD, 0., a.width() - 2. * ROW_PAD, 20.), tr("What you play shows up here"), SMALL, Weight::Regular, MUTED)
             }
             for (n, i) in items.iter().enumerate() {
-                let b = row(ui, ROW);
+                let b = row(ui, if flat { ROW } else { 48. });
                 if !b.intersects(&ui.clip) {
                     continue;
                 }
                 let (r, h) = hit(ui, ("played", n), b, item_title(&i.uri, &i.title));
                 if i.uri.starts_with("spotify:track:") {
                     self.maybe_start_song_drag(ui.ctx, r.id, || {
-                        vec![Track {
-                            uri: i.uri.clone(),
-                            title: i.title.clone(),
-                            artist_names: i.subtitle.clone(),
-                            art: i.art.clone(),
-                            color: i.color,
-                            playable: true,
-                            ..Default::default()
-                        }]
+                        vec![song(i)]
                     });
                 }
                 let on = self.audio.now_playing.as_ref().is_some_and(|t| t.uri == i.uri);
-                self.side_row(ui, b, i, false, h, on);
+                if flat {
+                    self.side_row(ui, b, i, false, h, on)
+                } else {
+                    self.played_row(ui, b, i, h, on)
+                }
                 let c = Card { uri: i.uri.clone(), kind: i.kind, title: i.title.clone(), subtitle: i.subtitle.clone(), art: i.art.clone(), color: i.color, round: false, track: None };
                 let menu = self.card_target(&c);
                 self.v.right_targets.push((b, menu.clone()));
                 let dragging = ui.ctx.dragged::<library::DraggedSongs>().is_some();
-                if r.secondary_clicked || r.clicked() && !dragging && on_menu(ui, b) {
+                if r.secondary_clicked || flat && r.clicked() && !dragging && on_menu(ui, b) {
                     self.popup(ui.ctx, menu)
                 } else if r.clicked() && !dragging && on {
                     self.toggle()
@@ -292,9 +322,17 @@ impl Desk {
             ui.space(12.)
         })
     }
+    /// A played song in the Liquid Glass version, like the ones in its queue.
+    fn played_row(&mut self, ui: &mut Ui, b: Rect, i: &RecentItem, h: f32, on: bool) {
+        ui.painter().fill(b, 12., tone(0.085 * h));
+        self.cover(ui, sub(b, 4., 5., 38., 38.), &i.art, false, Icon::Music);
+        let w = b.width() - 62.;
+        text(ui, sub(b, 54., 4., w, 22.), item_title(&i.uri, &i.title), 14.5, Weight::Semibold, if on { accent_color() } else { WHITE });
+        text(ui, sub(b, 54., 25., w, 18.), &i18n::subtitle(&strip_html(&i.subtitle)), 13.5, Weight::Regular, MUTED)
+    }
     /// Cover, title and artists of a song. The pointer brings its play and menu buttons.
     pub fn side_row(&mut self, ui: &mut Ui, b: Rect, i: &RecentItem, explicit: bool, h: f32, on: bool) {
-        ui.painter().fill(b, 3.6, Color::white(0.1 * h));
+        ui.painter().fill(b, 3.6, tone(0.1 * h));
         let art = Rect::from_center_size(vec2(b.left() + ROW_PAD + COVER * 0.5, b.center().y), Vec2::splat(COVER));
         self.cover(ui, art, &i.art, false, Icon::Music);
         if h > 0.01 {
@@ -311,7 +349,7 @@ impl Desk {
     }
     /// Keeps the song that has just begun for the list of played ones.
     pub fn remember_played(&mut self) {
-        if self.extra.no_local_history || self.remote_target().is_some() { return; }
+        if self.extra.no_local_history || self.extra.private_session || self.remote_target().is_some() { return; }
         let Some(t) = self.audio.now_playing.as_ref().filter(|t| self.audio.is_playing() && t.uri != self.v.played_last) else { return };
         self.v.played_last = t.uri.clone();
         if t.narration.is_some() || local_files::is_local_uri(&t.uri) || self.extra.played.first().is_some_and(|p| p.uri == t.uri) {
@@ -415,6 +453,7 @@ impl Desk {
                 ui.opacity = before
             }
             self.heart(ui, "like", place(11.), &song, 1.);
+            self.lyrics_card(ui, &song);
             let artist = lead.as_ref().and_then(|r| self.pages.get(r).cloned());
             if let Some(Page::Artist(p)) = artist.as_deref() {
                 self.artist_card(ui, p);
@@ -429,6 +468,45 @@ impl Desk {
                 ui.space(GAP)
             }
         })
+    }
+    /// The line being sung and the ones after it. A press opens all of them.
+    pub fn lyrics_card(&mut self, ui: &mut Ui, song: &Track) {
+        if self.extra.hide_lyrics_preview {
+            return;
+        }
+        let Some(page) = self.lyrics_of(song) else { return };
+        let Page::Lyrics(l) = &*page else { return };
+        if l.lines.iter().all(|line| line.words.trim().is_empty()) {
+            return;
+        }
+        let ms = self.audio.position_ms.saturating_add_signed(self.extra.effective_lyric_offset(&song.uri));
+        let now = playback::active_line(l, ms);
+        let flat = css::spotify();
+        if !flat {
+            ui.space(18.)
+        }
+        let a = row(ui, 176.);
+        let (r, h) = hit(ui, "lyrics-preview", a, tr("Lyrics preview"));
+        let color = self.v.dynamic_cover_color.unwrap_or_else(|| self.cover_color(Some((&song.art, song.color))));
+        ui.painter().fill(a, if flat { 7.2 } else { 14. }, color.lerp(Color::WHITE, 0.06 * h));
+        let w = a.width() - 2. * PAD;
+        text(ui, sub(a, PAD, 13., w, 22.), tr("Lyrics preview"), TEXT, Weight::Bold, Color::WHITE);
+        let mut y = 46.;
+        for (n, line) in l.lines.iter().enumerate().skip(now.unwrap_or(0)) {
+            let words = line.words.trim();
+            let words = clamp(ui, if words.is_empty() { "♪" } else { words }, 19., Weight::Bold, w, 2);
+            if y + words.size.y > a.height() - 8. {
+                break;
+            }
+            ui.painter().text(vec2(a.left() + PAD, a.top() + y), &words, Color::WHITE.fade(if now == Some(n) { 1. } else { 0.62 }));
+            y += words.size.y + 8.
+        }
+        if r.clicked() {
+            self.flip(Pane::Lyrics)
+        }
+        if flat {
+            ui.space(GAP)
+        }
     }
     /// The title of a card and the link on its right. Returns whether that was pressed.
     fn card_head(&mut self, ui: &mut Ui, a: Rect, title: &str, link: Option<&str>) -> bool {
@@ -452,7 +530,7 @@ impl Desk {
         self.cover(ui, sub(a, 0., 0., w, photo + 8.), &p.art, false, Icon::User);
         ui.clip = clip;
         ui.painter().gradient(sub(a, 0., 0., w, 72.), 7.2, Color::black(0.55), Color::black(0.), vec2(0., 1.));
-        text(ui, sub(a, PAD, 12., w - 2. * PAD, 22.), tr("About the artist"), TEXT, Weight::Bold, WHITE);
+        text(ui, sub(a, PAD, 12., w - 2. * PAD, 22.), tr("About the artist"), TEXT, Weight::Bold, Color::WHITE);
         if hit(ui, "about", pic, tr("About the artist")).0.clicked() {
             self.open_artist_modal(&p.uri, ui.ctx.time)
         }
@@ -531,7 +609,9 @@ impl Desk {
         let b = sub(a, ROW_PAD, 50.5, a.width() - 2. * ROW_PAD, ROW);
         let (r, h) = hit(ui, "next", b, item_title(&t.uri, &t.title));
         self.side_row(ui, b, &recent_item_from_track(t), t.explicit, h, false);
-        self.v.right_targets.push((b, Menu::track(t.clone(), None)));
+        if ui.ctx.input.secondary_clicked && ui.ctx.input.pointer.is_some_and(|p| b.contains(p)) {
+            self.v.right_targets.push((b, Menu::track(t.clone(), None)));
+        }
         if r.secondary_clicked || r.clicked() && on_menu(ui, b) {
             self.popup(ui.ctx, Menu::track(t.clone(), None))
         } else if r.clicked() {
@@ -580,5 +660,23 @@ mod tests {
         assert_eq!((slide_at(2.6, over), slide_at(3.1, over)), (over, over));
         assert!((slide_at(4.2, over) - 40.).abs() < 0.01);
         assert!(slide_at(5.19, over) < 1.);
+    }
+
+    #[test]
+    fn played_songs_of_the_account_join_the_ones_played_here() {
+        let item = |uri: &str, kind, at: &str| RecentItem { uri: uri.into(), kind, added_at: at.into(), ..recent_item_from_track(&Track::default()) };
+        let song = |uri, at| item(uri, EntityKind::Track, at);
+        let here = [song("b", "2026-12-26T19:00:00Z"), song("a", "2026-12-24T08:00:00Z")];
+        let account = [
+            song("phone", "2026-12-26"),
+            item("album", EntityKind::Album, "2026-12-26"),
+            song("b", "2026-12-26"),
+            song("car", "2026-12-25"),
+            song("a", "2026-12-24"),
+        ];
+        let uris = |items: Vec<RecentItem>| items.into_iter().map(|i| i.uri).collect::<Vec<_>>();
+        assert_eq!(uris(merge_played(&here, &account)), ["b", "phone", "car", "a"]);
+        assert_eq!(uris(merge_played(&here, &[])), ["b", "a"]);
+        assert_eq!(uris(merge_played(&[], &account)), ["phone", "b", "car", "a"]);
     }
 }

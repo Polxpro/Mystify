@@ -21,7 +21,57 @@ use bytemuck::{Pod, Zeroable};
 use crate::paint::{Cmd, DrawData, GShapeInst, GlassInst, ImageId, MaskInst, ShapeInst};
 use crate::text::{ATLAS_SIZE, SPRITE_ATLAS_SIZE, TextEngine};
 
-const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
+/// Keeps NVIDIA's Vulkan driver out of the process on a Linux machine that also has another GPU,
+/// which `Options::low_power` renders on. Loaded, the NVIDIA driver keeps
+/// `/dev/nvidia*` open for as long as the instance lives, which can keep the NVIDIA GPU from
+/// sleeping. Does nothing when the user steers the GPU choice, or when no other driver is
+/// installed. Call it first in `main`, before any thread starts.
+pub fn hide_unused_nvidia_vulkan() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::{env, fs};
+        const STEERED: &[&str] = &[
+            "VK_LOADER_DRIVERS_SELECT",
+            "VK_LOADER_DRIVERS_DISABLE",
+            "VK_DRIVER_FILES",
+            "VK_ICD_FILENAMES",
+            "__NV_PRIME_RENDER_OFFLOAD",
+            "__VK_LAYER_NV_optimus",
+            "DRI_PRIME",
+            "MESA_VK_DEVICE_SELECT",
+        ];
+        if STEERED.iter().any(|v| env::var_os(v).is_some()) {
+            return;
+        }
+        let entries = |dir: &str| fs::read_dir(dir).into_iter().flatten().flatten();
+        // PCI vendors of the render nodes; reading them does not wake a sleeping GPU.
+        let vendors: Vec<String> = entries("/sys/class/drm")
+            .filter(|e| e.file_name().to_string_lossy().starts_with("renderD"))
+            .filter_map(|e| fs::read_to_string(e.path().join("device/vendor")).ok())
+            .map(|v| v.trim().to_owned())
+            .collect();
+        let nvidia = vendors.iter().any(|v| v == "0x10de");
+        let other = vendors.iter().any(|v| v != "0x10de");
+        // Another hardware driver has to stay, or there is no adapter left (lavapipe is software).
+        let other_driver = ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d"]
+            .into_iter()
+            .flat_map(entries)
+            .any(|e| {
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                n.ends_with(".json") && !n.contains("nvidia") && !n.starts_with("lvp")
+            });
+        if nvidia && other && other_driver {
+            // SAFETY: called first in `main`, before the process has any other thread.
+            unsafe { env::set_var("VK_LOADER_DRIVERS_DISABLE", "*nvidia*") };
+        }
+    }
+}
+
+/// The scene keeps its alpha where the window can let what is behind it show through, which
+/// Linux compositors do. Elsewhere it keeps ten bits of color and no alpha.
+const SCENE_ALPHA: bool = cfg!(target_os = "linux");
+const SCENE_FORMAT: wgpu::TextureFormat =
+    if SCENE_ALPHA { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgb10a2Unorm };
 const MIPS: u32 = 6;
 const PAD: u32 = 32;
 const MAX_PROBES: u64 = 512;
@@ -33,7 +83,7 @@ const HALF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// half resolution.
 const HALF_BLUR: f32 = 6.0;
 /// The inside must be at least this large in pixels on both axes.
-const HALF_MIN: f32 = 64.0;
+const HALF_MIN: f32 = 32.0;
 /// Shape kind of the inside of glass drawn at half resolution.
 const HALF_SHAPE: u32 = 6;
 
@@ -116,6 +166,12 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("no graphics device: {e}"))?;
+        device.on_uncaptured_error(Arc::new(|err| {
+            log::error!("wgpu uncaptured error: {err}");
+        }));
+        device.set_device_lost_callback(|reason, msg| {
+            log::error!("wgpu device lost ({reason:?}): {msg}");
+        });
         Ok(Self { instance, adapter, device, queue })
     }
 
@@ -163,7 +219,7 @@ pub enum Quality {
 
 impl Quality {
     /// GPU time per frame above which [`Quality::Auto`] steps down.
-    pub const AUTO_BUDGET_MS: f32 = 14.0;
+    pub const AUTO_BUDGET_MS: f32 = 10.0;
 
     fn step(self) -> u32 {
         match self {
@@ -290,9 +346,12 @@ struct Capture {
 /// not copy the whole window between them.
 fn add_capture(list: &mut Vec<Capture>, c: Capture) {
     let mut c = c;
-    while let Some(i) = list.iter().position(|o| o.rect.grow(PAD as f32).intersects(&c.rect)) {
+    while let Some(i) = list
+        .iter()
+        .position(|o| o.first == c.first && o.rect.grow(PAD as f32).intersects(&c.rect))
+    {
         let o = list.swap_remove(i);
-        c = Capture { rect: c.rect.union(&o.rect), first: c.first.min(o.first) };
+        c = Capture { rect: c.rect.union(&o.rect), first: o.first };
     }
     list.push(c);
 }
@@ -303,8 +362,8 @@ fn add_capture(list: &mut Vec<Capture>, c: Capture) {
 /// it is measured.
 fn first_level(g: &GlassInst, probe: Option<[f32; 4]>) -> u32 {
     // Every lookup of the shader blurs by at least 0.45 of the radius, at the
-    // rim, and only a blur under 4 / 3 pixels reads the sharp level.
-    if g.blur * 0.45 < 1.5 {
+    // rim, and only a blur under ~1.25 pixels needs the sharp level.
+    if g.blur * 0.45 < 1.25 {
         return 0;
     }
     // The measurement reads the sharp level for rectangles under 16 pixels.
@@ -316,13 +375,13 @@ fn first_level(g: &GlassInst, probe: Option<[f32; 4]>) -> u32 {
 
 /// The mip level a glass element reads its blur from, and how far around its
 /// body it reads the backdrop.
-fn glass_reach(g: &GlassInst, b: &Px, probe: bool, ppp: f32) -> (u32, f32) {
+fn glass_reach(g: &GlassInst, b: &Px, probe: bool, ppp: f32, quality_step: u32) -> (u32, f32) {
     let half = (b.x1 - b.x0).min(b.y1 - b.y0) * 0.5;
     let mut r = g.blur;
-    if g.light_spill > 0.0 {
+    if quality_step == 0 && g.light_spill > 0.0 {
         r = r.max(14.0 * ppp);
     }
-    if g.shadow > 0.0 && g.shadow_tint > 0.0 {
+    if quality_step == 0 && g.shadow > 0.0 && g.shadow_tint > 0.0 {
         r = r.max((half * 1.6).max(10.0 * ppp));
     }
     if g.dark_edge > 0.0 {
@@ -353,7 +412,7 @@ fn interior(data: &DrawData, g: &GlassInst, ppp: f32) -> Option<Px> {
     }
     let s = data.gshapes.get(g.shape_start as usize)?;
     let curve = g.inner_height.max(g.outer_height).max(g.pinch_width).max(2.0 * ppp);
-    let inset = curve + 8.0 * g.rim_width.max(0.9) + 4.0 * ppp + 0.3 * s.radius[0].max(s.radius[1]);
+    let inset = curve + 6.0 * g.rim_width.max(0.9) + 3.0 * ppp + 0.25 * s.radius[0].max(s.radius[1]);
     let r = Px {
         x0: (s.center[0] - s.half[0] + inset).ceil(),
         y0: (s.center[1] - s.half[1] + inset).ceil(),
@@ -781,12 +840,28 @@ impl Growable {
     }
 }
 
+/// What a window that lets the desktop through draws with, where the scene
+/// keeps alpha (Linux): painting over a pixel can make it more opaque, never
+/// more see-through.
+struct SeeThrough {
+    /// Paints the clear color, alpha included, over the part of the window
+    /// that is drawn again.
+    clear: wgpu::RenderPipeline,
+    /// Takes away the part of the scene that glass will cover.
+    cut: wgpu::RenderPipeline,
+    /// Adds glass where the scene was taken away.
+    glass: wgpu::RenderPipeline,
+    /// Adds the inside of glass drawn at half resolution.
+    half: wgpu::RenderPipeline,
+}
+
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     shape_pipe: wgpu::RenderPipeline,
     glass_pipe: wgpu::RenderPipeline,
     half_pipe: wgpu::RenderPipeline,
+    see_through: Option<SeeThrough>,
     blur_pipe: wgpu::RenderPipeline,
     present_pipe: wgpu::RenderPipeline,
     stats_pipe: wgpu::ComputePipeline,
@@ -807,6 +882,7 @@ pub struct Renderer {
     atlas: wgpu::Texture,
     atlas_size: u32,
     sprites: wgpu::Texture,
+    sprites_size: u32,
     atlas_layout: wgpu::BindGroupLayout,
     atlas_group: wgpu::BindGroup,
     images: HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
@@ -856,7 +932,13 @@ impl Renderer {
         };
         let (shape_mod, glass_mod, blur_mod, stats_mod) = std::thread::scope(|s| {
             let h_shape = s.spawn(|| module("shape", format!("{common}\n{}", include_str!("shape.wgsl"))));
-            let h_glass = s.spawn(|| module("glass", format!("{common}\n{}", include_str!("glass.wgsl"))));
+            // Glass reads the alpha of its backdrop only where the scene keeps it.
+            let h_glass = s.spawn(|| {
+                module(
+                    "glass",
+                    format!("{common}\nconst SCENE_ALPHA: bool = {SCENE_ALPHA};\n{}", include_str!("glass.wgsl")),
+                )
+            });
             let h_blur = s.spawn(|| module("blur", include_str!("blur.wgsl").into()));
             let stats_mod = module("stats", include_str!("stats.wgsl").into());
             (
@@ -973,9 +1055,10 @@ impl Renderer {
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend,
-                        // The scene keeps no alpha; the half target needs it.
-                        // The output needs it for rounded window corners.
-                        write_mask: if format == SCENE_FORMAT {
+                        // The scene keeps no alpha where the window is opaque; the
+                        // half target needs it. The output needs it for rounded
+                        // window corners and to let the desktop through.
+                        write_mask: if format == SCENE_FORMAT && !SCENE_ALPHA {
                             wgpu::ColorWrites::COLOR
                         } else {
                             wgpu::ColorWrites::ALL
@@ -991,7 +1074,32 @@ impl Renderer {
         let glass_pl = pipe_layout(&[Some(&glass_layout), Some(&backdrop_layout)]);
         let blur_pl = pipe_layout(&[Some(&blur_layout)]);
         let stats_pl = pipe_layout(&[Some(&stats_layout)]);
-        let (shape_pipe, glass_pipe, half_pipe, blur_pipe, present_pipe, stats_pipe) =
+        // Takes away as much of what is there as the source covers.
+        let cut_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let add_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let (shape_pipe, glass_pipe, half_pipe, blur_pipe, present_pipe, stats_pipe, see_through) =
             std::thread::scope(|s| {
                 let h_shape = s.spawn(|| {
                     pipe(
@@ -1035,6 +1143,52 @@ impl Renderer {
                 let h_present = s.spawn(|| {
                     pipe("present", &blur_pl, &blur_mod, ("vs", "present"), TriangleList, output, None, &[])
                 });
+                let h_see = if !SCENE_ALPHA {
+                    None
+                } else {
+                    Some(s.spawn(|| SeeThrough {
+                        clear: pipe(
+                            "clear",
+                            &shape_pl,
+                            &shape_mod,
+                            ("vs", "fs"),
+                            TriangleStrip,
+                            SCENE_FORMAT,
+                            None,
+                            &[],
+                        ),
+                        cut: pipe(
+                            "glass cut",
+                            &glass_pl,
+                            &glass_mod,
+                            ("vs_full", "fs_cut"),
+                            TriangleStrip,
+                            SCENE_FORMAT,
+                            Some(cut_blend),
+                            &[],
+                        ),
+                        glass: pipe(
+                            "glass added",
+                            &glass_pl,
+                            &glass_mod,
+                            ("vs", "fs"),
+                            TriangleStrip,
+                            SCENE_FORMAT,
+                            Some(add_blend),
+                            &[],
+                        ),
+                        half: pipe(
+                            "glass half added",
+                            &shape_pl,
+                            &shape_mod,
+                            ("vs", "fs"),
+                            TriangleStrip,
+                            SCENE_FORMAT,
+                            Some(add_blend),
+                            &[],
+                        ),
+                    }))
+                };
                 let stats_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("stats"),
                     layout: Some(&stats_pl),
@@ -1050,6 +1204,7 @@ impl Renderer {
                     h_blur.join().expect("blur pipeline"),
                     h_present.join().expect("present pipeline"),
                     stats_pipe,
+                    h_see.map(|h| h.join().expect("see-through pipelines")),
                 )
             });
 
@@ -1094,7 +1249,8 @@ impl Renderer {
             })
         };
         let atlas = tex2d("glyphs", ATLAS_SIZE, wgpu::TextureFormat::R8Unorm);
-        let sprites = tex2d("sprites", SPRITE_ATLAS_SIZE, wgpu::TextureFormat::Rgba8Unorm);
+        // Allocate the color emoji atlas lazily when the first color sprite is uploaded.
+        let sprites = tex2d("sprites", 1, wgpu::TextureFormat::Rgba8Unorm);
         let atlas_group = Self::atlas_group(&device, &atlas_layout, &atlas, &sprites);
 
         let shape_group = Self::group4(&device, &shape_layout, &globals, &masks, &sampler, &[&shapes]);
@@ -1128,6 +1284,7 @@ impl Renderer {
             shape_pipe,
             glass_pipe,
             half_pipe,
+            see_through,
             blur_pipe,
             present_pipe,
             stats_pipe,
@@ -1148,6 +1305,7 @@ impl Renderer {
             atlas,
             atlas_size: ATLAS_SIZE,
             sprites,
+            sprites_size: 1,
             atlas_layout,
             atlas_group,
             images: HashMap::new(),
@@ -1220,27 +1378,30 @@ impl Renderer {
     }
 
     pub(crate) fn upload_image(&mut self, u: crate::context::ImageUpload) {
-        let Some(data) = u.nv12 else {
-            let id = self.add_image(u.w, u.h, &u.rgba);
-            debug_assert_eq!(id, u.id);
+        let Some((stream, data)) = u.data else {
+            self.add_image_with_id(u.id, u.w, u.h, &u.rgba);
             return;
         };
         let (w,h) = (u.w,u.h);
+        let (format, bpp) = match stream {
+            crate::context::Stream::Nv12 => (wgpu::TextureFormat::R8Unorm, 1),
+            crate::context::Stream::Bgra => (wgpu::TextureFormat::Bgra8Unorm, 4),
+        };
         let id = u.id.0;
         if id == self.next_image { self.next_image += 1; }
         if !self.images.get(&id).is_some_and(|(t,_)| t.width() == w && t.height() == h) {
             let t = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("NV12 video"),
+                label: Some("stream"),
                 size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
+                format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("video"),
+                label: Some("stream"),
                 layout: &self.image_layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
@@ -1249,13 +1410,19 @@ impl Renderer {
             });
             self.images.insert(id, (t, group));
         }
-        self.write_texture(&self.images[&id].0, 0, 0, 0, w, h, 1, &data);
+        self.write_texture(&self.images[&id].0, 0, 0, 0, w, h, bpp, &data);
         // Pixel content changed under the same ID, including behind the glass.
         self.damage.valid = false;
     }
 
     /// Upload an RGBA8 image (not premultiplied).
     pub fn add_image(&mut self, w: u32, h: u32, rgba: &[u8]) -> ImageId {
+        let id = ImageId(self.next_image);
+        self.add_image_with_id(id, w, h, rgba);
+        id
+    }
+
+    pub(crate) fn add_image_with_id(&mut self, id: ImageId, w: u32, h: u32, rgba: &[u8]) {
         assert_eq!(rgba.len(), (w * h * 4) as usize, "image data does not match its size");
         let levels = 32 - w.max(h).max(1).leading_zeros();
         let t = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1269,14 +1436,17 @@ impl Renderer {
             view_formats: &[],
         });
         self.write_texture(&t, 0, 0, 0, w, h, 4, rgba);
-        // Smaller versions, so scaled down images stay smooth.
+        // Smaller versions, so scaled down images stay smooth. Reuse two scratch buffers
+        // instead of allocating a new Vec per mip level.
         let (mut lw, mut lh) = (w, h);
-        let mut level: Vec<u8> = Vec::new();
+        let mut cur: Vec<u8> = Vec::new();
+        let mut next: Vec<u8> = Vec::new();
         for m in 1..levels {
-            let src: &[u8] = if m == 1 { rgba } else { &level };
-            let (nw, nh, next) = halve(src, lw, lh);
+            let src: &[u8] = if m == 1 { rgba } else { &cur };
+            let (nw, nh) = halve_into(src, lw, lh, &mut next);
             self.write_texture(&t, m, 0, 0, nw, nh, 4, &next);
-            (lw, lh, level) = (nw, nh, next);
+            (lw, lh) = (nw, nh);
+            std::mem::swap(&mut cur, &mut next);
         }
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("image"),
@@ -1286,16 +1456,36 @@ impl Renderer {
                 resource: wgpu::BindingResource::TextureView(&t.create_view(&Default::default())),
             }],
         });
-        let id = self.next_image;
-        self.next_image += 1;
-        self.images.insert(id, (t, group));
-        ImageId(id)
+        self.next_image = self.next_image.max(id.0 + 1);
+        self.images.insert(id.0, (t, group));
     }
 
     pub fn remove_image(&mut self, id: ImageId) {
         if id.0 != 0 {
             self.images.remove(&id.0);
         }
+    }
+
+    /// Drops full-window render targets and polls the device so freed GPU memory
+    /// is reclaimed while the window is minimized or hidden to the tray.
+    pub(crate) fn release_idle(&mut self) {
+        self.targets = None;
+        self.spare_since = None;
+        self.damage.valid = false;
+        self.damage.w = 0;
+        self.damage.h = 0;
+        self.damage.tiles.clear();
+        self.damage.tiles.shrink_to_fit();
+        self.damage.prev.clear();
+        self.damage.prev.shrink_to_fit();
+        self.damage.masks.clear();
+        self.damage.masks.shrink_to_fit();
+        self.glass_scratch.clear();
+        self.glass_scratch.shrink_to_fit();
+        self.half_shapes.clear();
+        self.half_shapes.shrink_to_fit();
+        self.images.shrink_to_fit();
+        let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1332,6 +1522,27 @@ impl Renderer {
             self.grow_atlas(text.atlas_size);
         }
         for u in text.uploads.drain(..) {
+            if u.color && self.sprites_size != SPRITE_ATLAS_SIZE {
+                self.sprites = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("sprites"),
+                    size: wgpu::Extent3d {
+                        width: SPRITE_ATLAS_SIZE,
+                        height: SPRITE_ATLAS_SIZE,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                self.sprites_size = SPRITE_ATLAS_SIZE;
+                self.atlas_group =
+                    Self::atlas_group(&self.device, &self.atlas_layout, &self.atlas, &self.sprites);
+            }
             let (t, bpp) = if u.color { (&self.sprites, 4) } else { (&self.atlas, 1) };
             let mut data = u.data;
             if u.color {
@@ -1540,12 +1751,12 @@ impl Renderer {
     #[cfg(test)]
     fn plan(data: &DrawData, screen: Px, grid: &mut Grid) -> Plan {
         let mut plan = Plan::default();
-        Self::plan_into(data, screen, grid, &mut plan);
+        Self::plan_into(data, screen, grid, &mut plan, 0);
         plan
     }
 
     /// Plans into `plan`, reusing what it holds from the last frame.
-    fn plan_into(data: &DrawData, screen: Px, grid: &mut Grid, plan: &mut Plan) {
+    fn plan_into(data: &DrawData, screen: Px, grid: &mut Grid, plan: &mut Plan, quality_step: u32) {
         grid.reset(screen);
         let Plan { passes, shapes, pass_shapes, spare } = plan;
         for mut p in passes.drain(..) {
@@ -1603,14 +1814,16 @@ impl Renderer {
                     let (drawn_level, shade) = grid.query(&b);
                     let level = drawn_level.max(shade).max(1).min(MAX_PASSES as u8 - 1);
                     // Later shapes stay on top of the visible part of the shadow.
-                    let mut sh = body.grow(g.shadow_radius * 0.55);
-                    sh.y1 += g.shadow_y;
-                    grid.shade(&sh.intersect(&clip), level);
+                    if quality_step == 0 && g.shadow > 0.0 {
+                        let mut sh = body.grow(g.shadow_radius * 0.55);
+                        sh.y1 += g.shadow_y;
+                        grid.shade(&sh.intersect(&clip), level);
+                    }
                     grid.mark(&b, level + 1);
                     grow(level as usize, passes, spare, pass_shapes);
                     let pass = &mut passes[level as usize];
                     pass.items.push(Item::Glass(index));
-                    let (lod, reach) = glass_reach(g, &b, probe != u32::MAX, data.ppp);
+                    let (lod, reach) = glass_reach(g, &b, probe != u32::MAX, data.ppp, quality_step);
                     let reads = b.grow(reach).intersect(&screen);
                     let first = first_level(g, data.probes.get(probe as usize).map(|p| p.1));
                     pass.glass.push(GlassUse { index, probe, drawn, reads, lod, first });
@@ -1660,7 +1873,7 @@ impl Renderer {
                 // A frame that redrew a small part says little about the rest.
                 if self.quality == Quality::Auto && t.large && self.auto.feed(ms) {
                     self.damage.valid = false;
-                    log::debug!("quality step {} after a frame of {ms:.1} ms", self.auto.step);
+                    log::info!("gpu quality step {} after {:.1} ms frame", self.auto.step, ms);
                 }
             }
             t.read.unmap();
@@ -1714,7 +1927,7 @@ impl Renderer {
         let screen = Px { x0: 0.0, y0: 0.0, x1: tex.0 as f32, y1: tex.1 as f32 };
         let mut grid = std::mem::take(&mut self.grid);
         let mut plan = std::mem::take(&mut self.plan);
-        Self::plan_into(data, screen, &mut grid, &mut plan);
+        Self::plan_into(data, screen, &mut grid, &mut plan, self.quality_step());
         self.grid = grid;
         // Backdrops for the passes with glass. A new one makes the frame full.
         for (pi, pass) in plan.passes.iter().enumerate() {
@@ -1736,15 +1949,18 @@ impl Renderer {
         let whole =
             !nothing && area.x0 <= 0.0 && area.y0 <= 0.0 && area.x1 >= screen.x1 && area.y1 >= screen.y1;
         // A part of the window is cleared by a rectangle in the clear color,
-        // drawn first in the first pass.
+        // drawn first in the first pass. Where the scene keeps alpha it is
+        // drawn without blending, so it can clear to a see-through color too.
+        let clear_alpha = if self.see_through.is_some() { data.clear[3].clamp(0.0, 1.0) } else { 1.0 };
         let clear = (!whole && !nothing).then(|| {
             let c = data.clear;
+            let a = clear_alpha;
             let r = area.grow(4.0);
             plan.shapes.push(ShapeInst {
                 rect: [r.x0, r.y0, r.x1, r.y1],
                 uv: [0.0; 4],
-                color: [c[0], c[1], c[2], 1.0],
-                color2: [c[0], c[1], c[2], 1.0],
+                color: [c[0], c[1], c[2], a],
+                color2: [c[0], c[1], c[2], a],
                 radius: [0.0; 2],
                 stroke: 0.0,
                 soft: 0.0,
@@ -1912,6 +2128,8 @@ impl Renderer {
             let y1 = (area.y1.max(0.0).ceil() as u32).min(t.tex.1);
             (x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1))
         };
+        // Glass in a window that lets the desktop through lets it through too.
+        let see_through = self.see_through.as_ref().filter(|_| data.clear[3] < 1.0);
 
         for (pi, p) in passes.iter().enumerate() {
             let level = t.levels.get(pi).and_then(Option::as_ref);
@@ -2025,7 +2243,14 @@ impl Renderer {
             }
             let load = if pi == 0 && whole {
                 let c = data.clear;
-                wgpu::LoadOp::Clear(wgpu::Color { r: c[0] as f64, g: c[1] as f64, b: c[2] as f64, a: 1.0 })
+                // In premultiplied alpha, where the scene keeps it.
+                let a = if SCENE_ALPHA { c[3].clamp(0.0, 1.0) } else { 1.0 };
+                wgpu::LoadOp::Clear(wgpu::Color {
+                    r: (c[0] * a) as f64,
+                    g: (c[1] * a) as f64,
+                    b: (c[2] * a) as f64,
+                    a: a as f64,
+                })
             } else {
                 wgpu::LoadOp::Load
             };
@@ -2052,8 +2277,14 @@ impl Renderer {
             if let (0, Some(c)) = (pi, clear)
                 && let Some((_, g)) = self.images.get(&0)
             {
-                mode = 1;
-                rp.set_pipeline(&self.shape_pipe);
+                if let Some(st) = &self.see_through {
+                    // Then the shapes after it set their own pipeline.
+                    mode = 0;
+                    rp.set_pipeline(&st.clear);
+                } else {
+                    mode = 1;
+                    rp.set_pipeline(&self.shape_pipe);
+                }
                 rp.set_bind_group(0, &self.shape_group, &[]);
                 rp.set_bind_group(1, &self.atlas_group, &[]);
                 rp.set_bind_group(2, g, &[]);
@@ -2082,6 +2313,28 @@ impl Renderer {
                             continue;
                         }
                         let half = half_shapes[index as usize];
+                        if let Some(st) = see_through {
+                            // The glass takes the place of the scene under it:
+                            // that is taken away first, then the inside at half
+                            // resolution and the rest of the glass are added.
+                            rp.set_pipeline(&st.cut);
+                            rp.set_bind_group(0, &self.glass_group, &[]);
+                            rp.set_bind_group(1, &lv.glass_group, &[]);
+                            rp.draw(0..4, index..index + 1);
+                            if half != u32::MAX {
+                                rp.set_pipeline(&st.half);
+                                rp.set_bind_group(0, &self.shape_group, &[]);
+                                rp.set_bind_group(1, &self.atlas_group, &[]);
+                                rp.set_bind_group(2, &t.half.as_ref().expect("made for this frame").1, &[]);
+                                rp.draw(0..4, half..half + 1);
+                            }
+                            rp.set_pipeline(&st.glass);
+                            rp.set_bind_group(0, &self.glass_group, &[]);
+                            rp.set_bind_group(1, &lv.glass_group, &[]);
+                            rp.draw(0..10, index..index + 1);
+                            mode = 0;
+                            continue;
+                        }
                         if half != u32::MAX {
                             if mode != 1 {
                                 rp.set_pipeline(&self.shape_pipe);
@@ -2170,20 +2423,38 @@ impl Renderer {
     }
 }
 
-/// Box filtered half size image.
-fn halve(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+/// Box filtered half size image into a reusable scratch buffer.
+fn halve_into(src: &[u8], w: u32, h: u32, out: &mut Vec<u8>) -> (u32, u32) {
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-    let mut out = Vec::with_capacity((nw * nh * 4) as usize);
+    out.clear();
+    out.reserve((nw * nh * 4) as usize);
+    let w_max = w - 1;
+    let h_max = h - 1;
     for y in 0..nh {
+        let y0 = (y * 2).min(h_max);
+        let y1 = (y0 + 1).min(h_max);
+        let row0 = (y0 * w * 4) as usize;
+        let row1 = (y1 * w * 4) as usize;
         for x in 0..nw {
-            let (x0, y0) = ((x * 2).min(w - 1), (y * 2).min(h - 1));
-            let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+            let x0 = ((x * 2).min(w_max) * 4) as usize;
+            let x1 = (((x * 2) + 1).min(w_max) * 4) as usize;
             for c in 0..4 {
-                let at = |x: u32, y: u32| src[((y * w + x) * 4 + c) as usize] as u32;
-                out.push(((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + 2) / 4) as u8);
+                let sum = src[row0 + x0 + c] as u32
+                    + src[row0 + x1 + c] as u32
+                    + src[row1 + x0 + c] as u32
+                    + src[row1 + x1 + c] as u32
+                    + 2;
+                out.push((sum >> 2) as u8);
             }
         }
     }
+    (nw, nh)
+}
+
+#[cfg(test)]
+fn halve(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let mut out = Vec::new();
+    let (nw, nh) = halve_into(src, w, h, &mut out);
     (nw, nh, out)
 }
 
@@ -2421,12 +2692,31 @@ mod tests {
         assert_eq!(first_level(&g, Some([0.0, 0.0, 40.0, 40.0])), 1);
         // A small measured rectangle reads the sharp level.
         assert_eq!(first_level(&g, Some([0.0, 0.0, 10.0, 10.0])), 0);
-        // A capture shared with clear glass keeps the copy.
+        // Clear glass does not force a full-res copy onto an adjacent blurred capture.
         let mut caps = Vec::new();
         add_capture(&mut caps, Capture { rect: Px::new([0.0, 0.0, 100.0, 100.0]), first: 1 });
         add_capture(&mut caps, Capture { rect: Px::new([90.0, 0.0, 200.0, 100.0]), first: 0 });
-        assert_eq!(caps.len(), 1);
-        assert_eq!(caps[0].first, 0);
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[0].first, 1);
+        assert_eq!(caps[1].first, 0);
+        // Matching first levels still merge.
+        add_capture(&mut caps, Capture { rect: Px::new([180.0, 0.0, 260.0, 100.0]), first: 0 });
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[1].first, 0);
+    }
+
+    #[test]
+    fn reduced_quality_shrinks_glass_reach() {
+        let mut g: GlassInst = Zeroable::zeroed();
+        g.blur = 8.0;
+        g.shadow = 0.5;
+        g.shadow_tint = 0.8;
+        g.light_spill = 0.6;
+        let b = Px::new([0.0, 0.0, 400.0, 400.0]);
+        let (lod_full, reach_full) = glass_reach(&g, &b, false, 1.0, 0);
+        let (lod_reduced, reach_reduced) = glass_reach(&g, &b, false, 1.0, 1);
+        assert!(lod_reduced < lod_full, "{lod_reduced} < {lod_full}");
+        assert!(reach_reduced < reach_full, "{reach_reduced} < {reach_full}");
     }
 
     #[test]

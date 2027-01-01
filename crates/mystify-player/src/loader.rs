@@ -156,7 +156,8 @@ impl Loader {
     pub(crate) fn new(api: ApiClient, cache: AudioCache) -> std::io::Result<Self> {
         Ok(Self {
             rt: tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(1)
+                .max_blocking_threads(4)
                 .enable_all()
                 .build()?,
             sp: SpClient::new(api.clone()),
@@ -183,6 +184,12 @@ impl Loader {
             if cache.open(&cache_uri).is_some() {
                 load.set(Progress::Cached(cache_uri));
                 return Ok(());
+            }
+            if !urgent && sp.license_cooldown_remaining().is_some() {
+                return Err(SpotifyError::Status {
+                    status: 429,
+                    body: "skipping prefetch during license rate-limit cooldown".into(),
+                });
             }
             // Relinked tracks keep the requested URI as the cache key, so a
             // prefetch and playback of the same track share one download.

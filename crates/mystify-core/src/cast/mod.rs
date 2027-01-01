@@ -4,6 +4,8 @@
 //! Spotify's own list of devices does not have them. After [`start`] a device is an ordinary Spotify
 //! Connect device with the id of its [`Speaker`], and playback can move to it.
 mod sign_in;
+pub mod media_server;
+pub mod upnp;
 
 use crate::{ApiClient, SpClient, SpotifyError};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
@@ -85,11 +87,21 @@ impl Found {
 /// is what an earlier search found.
 pub fn search(stop: &AtomicBool, before: Vec<Speaker>, mut show: impl FnMut(Vec<Speaker>)) {
     let Ok(daemon) = ServiceDaemon::new() else { return };
-    if let Ok(events) = daemon.browse(SERVICE) {
+    if let Ok(mut events) = daemon.browse(SERVICE) {
         let start = Instant::now();
+        let mut last_query = Instant::now();
+        let mut retries = 0u32;
         let mut shown = before.clone();
         let mut found = Found { here: BTreeMap::new(), before };
         while !stop.load(Ordering::Relaxed) {
+            if found.here.is_empty() && retries < 3 && last_query.elapsed() >= Duration::from_secs(4 << retries) {
+                retries += 1;
+                let _ = daemon.stop_browse(SERVICE);
+                if let Ok(next) = daemon.browse(SERVICE) {
+                    events = next;
+                }
+                last_query = Instant::now();
+            }
             match events.recv_timeout(Duration::from_millis(250)) {
                 Ok(ServiceEvent::ServiceResolved(service)) => {
                     let text = |key| service.get_property_val_str(key).unwrap_or_default();

@@ -844,8 +844,12 @@
             json: async () => JSON.parse(r.body),
         };
     };
+    const SAFE_SPOTIFY_GET = /^https:\/\/api\.spotify\.com\/v1\/(?:me\/top\/(?:tracks|artists)|me\/player\/recently-played|tracks(?:\/[^?#]+)?|artists(?:\/[^?#]+)?|albums(?:\/[^?#]+)?|playlists\/[^?#]+|search|recommendations|audio-features(?:\/[^?#]+)?)(?:\?[^#]*)?$/;
     const cosmos = (method) => async (url, body, headers) => {
         url = String(url);
+        if (method === "GET" && SAFE_SPOTIFY_GET.test(url)) {
+            return request("spotify_get", { url });
+        }
         if (!url.startsWith("https://") || /^https:\/\/([a-z0-9-]+\.)*spotify\.com\//i.test(url))
             throw new Error(`${url} needs your Spotify account, which Mystify does not share with extensions. Use Spicetify.Platform.PlaylistAPI / RootlistAPI / LibraryAPI or Mystify.playlists / library / catalog instead.`);
         const r = await fetch(url, { method, headers: { ...(body ? { "content-type": "application/json" } : {}), ...headers }, body: body ? (typeof body === "string" ? body : JSON.stringify(body)) : undefined });
@@ -978,6 +982,32 @@
     };
 
     // ---- Interactive Modals --------------------------------------------------------------------
+    const HTML_ENTITIES = { nbsp: " ", amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" };
+    const stripHtml = (raw) => {
+        const s = String(raw ?? "");
+        if (!/[<&]/.test(s)) return s;
+        // Convert common block/break tags to newlines, then drop remaining tags in a single scan.
+        let out = "";
+        let i = 0;
+        while (i < s.length) {
+            if (s[i] === "<") {
+                const close = s.indexOf(">", i + 1);
+                if (close === -1) break;
+                const tag = s.slice(i + 1, close).trim().toLowerCase();
+                if (tag === "br" || tag === "br/" || tag.startsWith("br ")) out += "\n";
+                else if (/^\/(p|div|li|h[1-6]|tr)\b/.test(tag)) out += "\n";
+                else if (/^li(\s|$)/.test(tag)) out += "• ";
+                i = close + 1;
+            } else {
+                out += s[i];
+                i += 1;
+            }
+        }
+        return out
+            .replace(/&(nbsp|amp|lt|gt|quot|#39);/gi, (_, name) => HTML_ENTITIES[name.toLowerCase()] ?? "")
+            .replace(/\n{3,}/g, "\n\n")
+            .trim();
+    };
     const modalCallbacks = new Map();
     const showModal = ({ title = info.name, content = "", text: bodyText, sections = [], buttons = [], progress: prog = null } = {}) => {
         if (content !== undefined && content !== null && typeof content !== "string") pageOnly("A web element in a popup")();
@@ -998,7 +1028,7 @@
             : [];
         act("modal", {
             title: String(title ?? info.name),
-            text: String(bodyText ?? content ?? ""),
+            text: stripHtml(bodyText ?? content ?? ""),
             sections: wireSections,
             buttons: wireButtons,
             progress: typeof prog === "number" && Number.isFinite(prog) ? Math.min(Math.max(prog, 0), 1) : null,
@@ -1092,6 +1122,33 @@
     for (const name of ["React", "ReactDOM", "ReactDOMServer", "ReactComponent", "ReactHook", "ReactQuery", "ReactFlipToolkit", "Tippy", "TippyProps", "GraphQL", "Snackbar", "Locale", "classnames", "getAudioData", "colorExtractor"])
         define(api, name, pageOnly(`Spicetify.${name}`));
 
+    // ---- Colors for themes ---------------------------------------------------------------------
+    const rgb = (color) => {
+        const m = /^#([0-9a-f]{6})$/i.exec(color);
+        if (!m) throw new TypeError(`${color} is not a color like #ff8800`);
+        return [16, 8, 0].map((n) => (parseInt(m[1], 16) >> n) & 255);
+    };
+    const hex = (parts) => "#" + parts.map((v) => Math.round(Math.min(255, Math.max(0, v))).toString(16).padStart(2, "0")).join("");
+    const hsl = (color) => {
+        const [r, g, b] = rgb(color).map((v) => v / 255);
+        const most = Math.max(r, g, b), far = most - Math.min(r, g, b), l = most - far / 2;
+        if (!far) return [0, 0, l];
+        const h = most === r ? ((g - b) / far + 6) % 6 : most === g ? (b - r) / far + 2 : (r - g) / far + 4;
+        return [h / 6, far / (1 - Math.abs(2 * l - 1)), l];
+    };
+    const fromHsl = (h, s, l) => hex([0, 8, 4].map((n) => {
+        const k = (n + h * 12) % 12;
+        return 255 * (l - s * Math.min(l, 1 - l) * Math.max(-1, Math.min(k - 3, 9 - k, 1)));
+    }));
+    const luminance = (color) => {
+        const [r, g, b] = rgb(color).map((v) => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const contrast = (a, b) => {
+        const [low, high] = [luminance(a), luminance(b)].sort((x, y) => x - y);
+        return (high + 0.05) / (low + 0.05);
+    };
+
     /** What only this app has. */
     const Mystify = Object.create(api);
     Mystify.version = info.version;
@@ -1101,6 +1158,26 @@
         /** Colors by the names of the variables in custom.css, such as { accent: "#ff8800", bgTop: "#000" }. */
         set: (colors) => act("theme", { colors: Object.fromEntries(Object.entries(colors).map(([k, v]) => [k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase()).replace(/^-+/, ""), String(v)])) }),
         reset: () => act("theme", { colors: null }),
+        /** A color between two others. `t` is 0 for `a` and 1 for `b`. */
+        mix: (a, b, t) => hex(rgb(a).map((v, n) => v + (rgb(b)[n] - v) * t)),
+        /** The same color with another lightness, from 0 to 1, and at most this saturation. */
+        shade: (color, lightness, saturation = 1) => {
+            const [h, s] = hsl(color);
+            return fromHsl(h, Math.min(s, saturation), lightness);
+        },
+        /** A color by its hue in degrees, with saturation and lightness from 0 to 1. */
+        hsl: (hue, saturation, lightness) => fromHsl((((hue % 360) + 360) % 360) / 360, saturation, lightness),
+        /** How well one color can be read on another, from 1 to 21. Text needs 4.5. */
+        contrast,
+        /** `color` as light or dark as it has to be to be read on `on`. */
+        readable: (color, on, least = 4.5) => {
+            const to = luminance(on) < 0.18 ? "#ffffff" : "#000000";
+            for (let t = 0; t < 1; t += 0.05) {
+                const c = Mystify.theme.mix(color, to, t);
+                if (contrast(c, on) >= least) return c;
+            }
+            return to;
+        },
     };
     Mystify.settings = settingsApi;
     Mystify.ui = {
@@ -1109,6 +1186,40 @@
             modalCallbacks.clear();
             act("close_modal");
         },
+        openPage: (id) => send("open_page", { id: String(id ?? "") }),
+    };
+    const lyricsProviders = [];
+    const customPages = new Map();
+    Mystify.player = Object.assign(Object.create(Player), {
+        setCoverVideo: (url) => send("set_cover_video", { url: url ? String(url) : null }),
+        setCoverImage: (url) => send("set_cover_image", { url: url ? String(url) : null }),
+        clearCoverOverride: () => {
+            send("set_cover_video", { url: null });
+            send("set_cover_image", { url: null });
+        },
+        setStatusBadge: (text, color) => send("set_status_badge", {
+            text: text ? String(text) : null,
+            color: color ? String(color) : null,
+        }),
+    });
+    Mystify.lyrics = {
+        registerProvider: ({ name, fetch } = {}) => {
+            if (typeof fetch !== "function") throw new TypeError("fetch must be a function");
+            lyricsProviders.push({ name: String(name ?? "Custom"), fetch });
+            send("register_lyrics_provider", { name: name ? String(name) : null });
+        },
+    };
+    Mystify.pages = {
+        register: ({ id, title, icon, onAction } = {}) => {
+            const pageId = String(id ?? "").trim();
+            if (!pageId) throw new TypeError("page id is required");
+            customPages.set(pageId, typeof onAction === "function" ? onAction : null);
+            send("register_page", { id: pageId, title: String(title ?? pageId), icon: String(icon ?? "") });
+        },
+        update: (id, blocks) => {
+            send("page_content", { id: String(id ?? ""), blocks: Array.isArray(blocks) ? blocks : [] });
+        },
+        open: (id) => send("open_page", { id: String(id ?? "") }),
     };
     Mystify.playlists = {
         list: async () => {
@@ -1158,6 +1269,16 @@
         getTempos: (uris) => request("catalog_tempos", { uris: normalizeUrisArg(uris) }),
         getProfile: () => request("profile", {}),
     };
+    Mystify.stats = {
+        getSummary: (opts = {}) =>
+            request("stats", {
+                days: opts?.days != null ? Math.max(1, Math.round(Number(opts.days))) || null : null,
+                limit: opts?.limit != null ? Math.max(1, Math.round(Number(opts.limit))) || 10 : 10,
+            }),
+        getTopTracks: async (opts = {}) => (await Mystify.stats.getSummary(opts)).topTracks ?? [],
+        getTopArtists: async (opts = {}) => (await Mystify.stats.getSummary(opts)).topArtists ?? [],
+        getRecent: async (opts = {}) => (await Mystify.stats.getSummary(opts)).recent ?? [],
+    };
 
     global.Spicetify = api;
     global.Mystify = Mystify;
@@ -1182,6 +1303,8 @@
         state({ state }) {
             const { before, changed } = update(state);
             if (changed) emit("songchange", Player.data);
+            // A cover can be read a moment after its song starts.
+            if (changed || before.item?.color !== now.item?.color) emit("colorchange", now.item?.color ?? null);
             if (before.playing !== now.playing) emit("onplaypause", Player.data);
             if (before.page !== now.page) for (const fn of [...pages]) run(fn, History.location);
         },
@@ -1243,6 +1366,27 @@
             waiting.delete(id);
             if (error != null) w?.reject(new Error(error));
             else w?.resolve(value);
+        },
+        lyrics_fetch({ req_id, track }) {
+            const provider = lyricsProviders[0];
+            if (!provider) {
+                send("lyrics_result", { req_id, synced: null, plain: null });
+                return;
+            }
+            Promise.resolve()
+                .then(() => provider.fetch(track))
+                .then(
+                    (res) => send("lyrics_result", {
+                        req_id,
+                        synced: typeof res?.synced === "string" ? res.synced : null,
+                        plain: typeof res?.plain === "string" ? res.plain : (typeof res === "string" ? res : null),
+                    }),
+                    () => send("lyrics_result", { req_id, synced: null, plain: null }),
+                );
+        },
+        page_action({ id, action }) {
+            const handler = customPages.get(id);
+            if (handler) run(handler, action);
         },
     };
     update(info.state);

@@ -80,6 +80,18 @@ impl Extras {
         self.home_hidden_groups.iter().any(|k| k == key)
     }
     fn home_hides_section(&self, s: &HomeSection) -> bool {
+        if self.features.disable_podcasts {
+            let lower = s.title.to_lowercase();
+            if lower.contains("podcast")
+                || lower.contains("audiobook")
+                || lower.contains("episode")
+                || lower == "shows"
+                || lower.starts_with("shows ")
+                || lower.ends_with(" shows")
+            {
+                return true;
+            }
+        }
         self.home_hides(key(s))
             || section_group(&s.title).is_some_and(|g| self.home_hides_group(g.key))
     }
@@ -295,7 +307,7 @@ mod tests {
         e.home_hidden_groups = vec!["for-fans-of".into(), "more-like".into()];
         assert_eq!(names(&e, &h), ["grid", "Recently played", "Made For Angel"]);
 
-        e.track_columns = TrackColumns { hide_album: false, hide_added: true, hide_plays: true, hide_time: false };
+        e.track_columns = TrackColumns { hide_album: false, hide_added: true, hide_plays: true, hide_time: false, ..Default::default() };
         let saved: Extras = serde_json::from_slice(&serde_json::to_vec(&e).unwrap()).unwrap();
         assert_eq!(names(&saved, &h), ["grid", "Recently played", "Made For Angel"]);
         assert_eq!(saved.track_columns, e.track_columns);

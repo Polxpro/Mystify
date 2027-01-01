@@ -81,6 +81,9 @@ impl Desk {
             let now = ctx.time;
             self.updater.dismiss(now);
             ctx.set_focus(None)
+        } else if self.v.local_lyrics_editor.is_some() {
+            self.v.local_lyrics_editor = None;
+            ctx.set_focus(None)
         } else if self.v.credits.is_some() {
             if let Some(m) = self.v.credits.as_mut() {
                 if m.closing.is_none() {
@@ -97,10 +100,16 @@ impl Desk {
         } else if self.dj.open {
             self.dj_escape(ctx);
         } else if ctx.close_popups() {
+        } else if self.v.stage.eq_open && self.v.expanded {
+            self.v.stage.eq_open = false;
+            ctx.set_focus(None)
+        } else if self.v.collection_tools.lyrics.offset_open {
+            self.v.collection_tools.lyrics.offset_open = false;
+            ctx.set_focus(None)
         } else if self.v.search_history_open {
             self.v.search_history_open = false;
             ctx.set_focus(None)
-        } else if self.v.collection_tools.lyrics.open && (self.v.expanded || self.v.pane == Pane::Lyrics) {
+        } else if self.v.collection_tools.lyrics.open && (self.v.expanded || self.v.lyrics_open || self.v.pane == Pane::Lyrics) {
             self.v.collection_tools.lyrics = Default::default();
             ctx.set_focus(None)
         } else if self.v.playlist_find_typing {
@@ -119,6 +128,8 @@ impl Desk {
             self.v.fullscreen = false
         } else if self.v.pane != Pane::None {
             self.v.pane = Pane::None
+        } else if self.v.lyrics_open {
+            self.v.lyrics_open = false
         } else if self.v.expanded {
             self.v.expanded = false
         } else if self.v.library_search {
@@ -172,12 +183,28 @@ impl Desk {
         if !ctx.input.keys.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
-        let command = |ctx: &mut Context, k: Key| {
-            let keys = &mut ctx.input.keys;
-            let count = keys.len();
-            keys.retain(|(key, m)| !(*key == k && m.command));
-            keys.len() != count
-        };
+        if let Some(action) = self.v.capturing_keybind {
+            if let Some((key, mods)) = ctx.input.keys.first().copied() {
+                ctx.input.keys.clear();
+                if key == Key::Escape {
+                    self.v.capturing_keybind = None;
+                } else if matches!(key, Key::Backspace | Key::Delete)
+                    && !mods.command
+                    && !mods.alt
+                    && !mods.shift
+                {
+                    self.extra.set_keybind(action, None);
+                    self.v.capturing_keybind = None;
+                    self.save();
+                } else if let Some(kb) = keybinds::Keybind::from_input(key, mods) {
+                    self.extra.set_keybind(action, Some(kb));
+                    self.v.capturing_keybind = None;
+                    self.save();
+                }
+                ctx.request_repaint();
+            }
+            return;
+        }
         if (self.editing_mix() || self.mixer.confirm.is_some()) && css::spotify() {
             self.mix_keys(ctx);
             return;
@@ -189,13 +216,14 @@ impl Desk {
         }
         if self.updater.visible()
             || self.dj.editing
+            || self.v.local_lyrics_editor.is_some()
             || self.v.artist_modal.is_some()
             || self.v.credits.is_some()
             || self.editing_mix()
         {
             return;
         }
-        if ctx.input.take_key(Key::F11) {
+        if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::FullScreen)) {
             ctx.close_popups();
             self.full_screen()
         }
@@ -217,11 +245,17 @@ impl Desk {
             self.history_forward();
             return;
         }
+        if !editing && ctx.input.text.contains("--") {
+            let text = ctx.input.text.clone();
+            if self.paste_theme(ctx, &text) {
+                return;
+            }
+        }
         if self.route == Route::Settings && self.v.playlist_find_typing && ctx.input.take_key(Key::Enter) {
             self.v.settings_find.next(ctx.input.modifiers.shift);
             return;
         }
-        if command(ctx, Key::Char('f')) {
+        if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::FindInPage)) {
             if self.can_find() {
                 self.open_playlist_find(ctx);
             } else {
@@ -232,7 +266,7 @@ impl Desk {
                 }
             }
         }
-        if command(ctx, Key::Char('k')) {
+        if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::Search)) {
             self.v.focus_search = true;
             self.v.expanded = false;
             if self.v.fullscreen {
@@ -242,75 +276,67 @@ impl Desk {
         if self.v.editing {
             return;
         }
-        if command(ctx, Key::Char('j')) {
+        if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::JumpToCurrent)) {
             self.jump_to_playing(ctx);
             return;
         }
-        if command(ctx, Key::Char('h')) {
+        if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::History)) {
             self.go(Route::Listening);
             return;
         }
-        if command(ctx, Key::Char('z')) {
+        if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::Undo)) {
             if !self.undo_song_removal(ctx) { self.undo_playback(ctx); }
             return;
         }
         if self.can_mini_player() {
-            let before = ctx.input.keys.len();
-            ctx.input.keys.retain(|(key, m)| !(*key == Key::Char('m') && m.command && m.shift));
-            if ctx.input.keys.len() != before {
+            if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::MiniPlayer)) {
                 self.v.mini_requested = true;
                 return;
             }
+            if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::FloatingLyrics)) {
+                self.v.mini_lyrics_bar_requested = true;
+                return;
+            }
         }
-        let shift = |ctx: &mut Context, k: Key| {
-            let keys = &mut ctx.input.keys;
-            let count = keys.len();
-            keys.retain(|(key, m)| !(*key == k && m.shift && !m.command));
-            keys.len() != count
-        };
-        let seconds = 5 * (shift(ctx, Key::Right) as i64 - shift(ctx, Key::Left) as i64);
+        let seek_back = keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::SeekBack));
+        let seek_fwd = keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::SeekForward));
+        let seconds = 5 * (seek_fwd as i64 - seek_back as i64);
         self.seek_by(ctx, seconds * 1000);
-        if ctx.input.take_key(Key::Space) {
+        if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::PlayPause)) {
             self.toggle()
         }
         // The DJ decides the order of its set.
         if self.audio.context_uri != mystify_core::dj::URI {
-            if command(ctx, Key::Char('s')) {
+            if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::Shuffle)) {
                 self.toggle_shuffle_active()
             }
-            if command(ctx, Key::Char('r')) {
+            if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::Repeat)) {
                 self.cycle_repeat_active()
             }
         }
-        let plain = |ctx: &mut Context, k: Key| {
-            let keys = &mut ctx.input.keys;
-            let count = keys.len();
-            keys.retain(|(key, m)| !(*key == k && !m.command && !m.alt));
-            keys.len() != count
-        };
-        if plain(ctx, Key::Char('l')) {
+        if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::Lyrics)) {
             if self.v.expanded {
                 self.show_mode(if self.v.stage.mode == 1 { 0 } else { 1 })
             } else {
                 self.flip(Pane::Lyrics)
             }
         }
-        if plain(ctx, Key::Char('q')) {
+        if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::Queue)) {
             self.flip(Pane::Queue)
         }
-        if command(ctx, Key::Left) {
+        if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::PreviousTrack)) {
             self.skip(-1)
         }
-        if command(ctx, Key::Right) {
+        if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::NextTrack)) {
             self.skip(1)
         }
-        if command(ctx, Key::Up) {
+        if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::VolumeUp)) {
             self.set_volume_active((self.audio.volume + 0.05).min(1.))
         }
-        if command(ctx, Key::Down) {
+        if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::VolumeDown)) {
             self.set_volume_active((self.audio.volume - 0.05).max(0.))
         }
-        if plain(ctx, Key::Char('m')) {
+        if keybinds::take_action(ctx, self.extra.keybind(keybinds::ShortcutAction::Mute)) {
             self.mute()
         }
         ctx.input.keys.retain(|(key, m)| !self.extensions.key(*key, *m));
@@ -325,6 +351,7 @@ impl Desk {
     }
     /// Starts a frame: shortcuts and the release notes. Returns whether the notes are up.
     fn begin(&mut self, ctx: &mut Context) -> bool {
+        ctx.scroll_speed = self.extra.scroll_speed();
         if let Some(percent) = display::zoom_input(ctx, self.extra.percent()) {
             self.set_zoom(ctx, percent);
         }
@@ -340,9 +367,12 @@ impl Desk {
                     && !self.updater.visible()
                     && !ctx.any_active())
         });
-        if show_news {
+        if show_news || self.v.new_year_card {
             ctx.set_focus(None);
         } else if self.v.menu.is_none() {
+            if self.v.save_menu.is_some() && ctx.input.take_key(Key::Escape) {
+                self.close_save_menu(ctx);
+            }
             self.keys(ctx);
         }
         self.v.editing = false;
@@ -351,16 +381,12 @@ impl Desk {
     /// Blurred artwork behind everything.
     fn backdrop(&mut self, ctx: &mut Context, g: ImageId) {
         let p = self.pages.get(&self.route).cloned();
-        let color = self
-            .audio
-            .now_playing
-            .as_ref()
-            .and_then(|t| t.color.or_else(|| self.art.color(&t.art)));
+        let song = self.audio.now_playing.as_ref();
+        // The cover of the song gets the same colors in the window as in the full player.
+        let stage = (song.is_some() || self.v.expanded) && !css::light();
+        let color = song.and_then(|t| t.color.or_else(|| self.art.color(&t.art)));
         let hint = p.as_deref().and_then(Page::color);
-        let wall = self
-            .audio
-            .now_playing
-            .as_ref()
+        let wall = song
             .map(|t| &t.art)
             .filter(|a| !a.sources.is_empty())
             .or_else(|| match p.as_deref() {
@@ -376,14 +402,38 @@ impl Desk {
                 Some(Page::User(p)) if !p.image.sources.is_empty() => Some(&p.image),
                 _ => None,
             });
+        let moving = if css::spotify() { css::active().parts.get(css::Part::Backdrop) == 2 } else { self.extra.moving_background };
+        let motion = if !moving {
+            WallpaperMotion::Off
+        } else if self.audio.is_playing() {
+            WallpaperMotion::Playing
+        } else {
+            WallpaperMotion::Paused
+        };
         self.art.wallpaper(
             ctx,
             wall.filter(|_| !self.extra.plain),
             g,
-            hint.or(color).unwrap_or(0x9a60ac),
+            match song {
+                _ if self.v.expanded => self.v.dynamic_cover_color.map(Color::to_hex).unwrap_or(0x181818),
+                // Page and catalog colors can be unrelated to the actual cover.
+                Some(t) if stage => stage_color(self.art.color(&t.art).or(t.color).unwrap_or(0x181818)).to_hex(),
+                _ => hint.or(color).unwrap_or(0x9a60ac),
+            },
             self.look.light,
+            motion,
+            self.extra.moving_background_style,
+            stage,
         );
     }
+    fn in_lyrics_or_fullscreen(&self) -> bool {
+        self.v.expanded
+            || self.v.fullscreen
+            || self.v.lyrics_open
+            || self.v.pane == Pane::Lyrics
+            || matches!(self.route, Route::Lyrics(_))
+    }
+
     pub fn shell(&mut self, ctx: &mut Context, g: ImageId) {
         #[cfg(feature = "lab")]
         self.lab_keys(ctx);
@@ -394,28 +444,128 @@ impl Desk {
         self.theme_step(ctx);
         self.look.apply(ctx);
         self.extra.graphics.apply(ctx, self.extra.eco, self.extra.reduce);
+        let in_focus_view = self.in_lyrics_or_fullscreen();
+        let dyn_active = self.extra.dynamic_accent
+            && (self.extra.dynamic_theme_scope == DynamicThemeScope::WholeApp || in_focus_view);
+        let dyn_accent = if dyn_active {
+            let target = self
+                .audio
+                .now_playing
+                .as_ref()
+                .and_then(|t| t.color.or_else(|| self.art.color(&t.art)))
+                .map(|hex| css::cover_accent_color(hex, css::light()));
+            match (self.v.dynamic_accent_color, target) {
+                (Some(cur), Some(goal)) if !ctx.theme.reduce_motion => {
+                    let next = cur.lerp(goal, (ctx.dt * 6.0).clamp(0.08, 1.0));
+                    if (next.r - goal.r).abs() + (next.g - goal.g).abs() + (next.b - goal.b).abs() > 0.01 {
+                        ctx.request_repaint();
+                        self.v.dynamic_accent_color = Some(next);
+                        Some(next)
+                    } else {
+                        self.v.dynamic_accent_color = Some(goal);
+                        Some(goal)
+                    }
+                }
+                (_, goal) => {
+                    self.v.dynamic_accent_color = goal;
+                    goal
+                }
+            }
+        } else {
+            self.v.dynamic_accent_color = None;
+            None
+        };
+        let target_cover = self
+            .audio
+            .now_playing
+            .as_ref()
+            .map(|t| {
+                if self.v.expanded && !css::light() {
+                    // Page and catalog colors can be unrelated to the actual cover.
+                    stage_color(self.art.color(&t.art).or(t.color).unwrap_or(0x181818))
+                } else {
+                    self.cover_color(Some((&t.art, t.color)))
+                }
+            });
+        match (self.v.dynamic_cover_color, target_cover) {
+            (Some(cur), Some(goal)) if !ctx.theme.reduce_motion => {
+                let next = cur.lerp(goal, (ctx.dt * 5.0).clamp(0.06, 1.0));
+                if (next.r - goal.r).abs() + (next.g - goal.g).abs() + (next.b - goal.b).abs() > 0.008 {
+                    ctx.request_repaint();
+                    self.v.dynamic_cover_color = Some(next);
+                } else {
+                    self.v.dynamic_cover_color = Some(goal);
+                }
+            }
+            (_, goal) => {
+                self.v.dynamic_cover_color = goal;
+            }
+        }
+        css::set_dynamic_accent(dyn_accent);
         css::apply_to_context(ctx, ACCENT);
+        if !css::spotify() {
+            if let Some(blur) = self.extra.glass_blur {
+                let thick = blur.clamp(0., 64.);
+                ctx.theme.thick.blur = thick;
+                ctx.theme.regular.blur = (thick * 0.75).max(0.);
+            }
+            if let Some(opacity) = self.extra.glass_opacity {
+                ctx.theme.glass_tint = opacity.clamp(0., 1.);
+            }
+            if let Some(tint_strength) = self.extra.glass_tint_strength {
+                let k = tint_strength.clamp(0., 1.);
+                if k > 0.005 {
+                    let base = accent_color();
+                    let blend = |cur: Option<Color>, alpha: f32| {
+                        let c = base.fade(alpha);
+                        Some(match cur {
+                            Some(prev) => prev.lerp(c, k),
+                            None => c,
+                        })
+                    };
+                    ctx.theme.thick.tint = blend(ctx.theme.thick.tint, (k * 0.28).clamp(0., 0.35));
+                    ctx.theme.regular.tint = blend(ctx.theme.regular.tint, (k * 0.22).clamp(0., 0.28));
+                }
+            }
+        }
+        let desktop = self.desktop_background(ctx, true);
+        let scope_blocks_backdrop = self.extra.dynamic_accent
+            && self.extra.dynamic_theme_scope == DynamicThemeScope::LyricsAndFullscreen
+            && !in_focus_view;
         if css::spotify() {
             let all = ctx.screen;
-            ctx.background().fill(all, 0., css::active().bg_top.unwrap_or(Color::BLACK));
-            if let Some((art, dim)) = self.background_picture() {
-                self.art.custom_wallpaper(ctx, &self.jobs, &art, dim);
+            if !desktop {
+                let base_bg = css::active().bg_top.unwrap_or(Color::BLACK);
+                ctx.background().fill(all, 0., base_bg);
+                if let Some((art, dim)) = self.background_picture() {
+                    self.art.custom_wallpaper(ctx, &self.jobs, &art, dim);
+                } else if self.cover_backdrop() && !scope_blocks_backdrop {
+                    self.backdrop(ctx, g);
+                } else if dyn_active && self.extra.dynamic_theme_scope == DynamicThemeScope::WholeApp {
+                    if let Some(cover_bg) = self.v.dynamic_cover_color {
+                        let top = base_bg.lerp(cover_bg, if css::light() { 0.16 } else { 0.32 });
+                        ctx.background().gradient(all, 0., top, base_bg, vec2(0.25, 1.));
+                    }
+                }
             }
             self.spotify_layout(ctx)
         } else {
-            if let Some((art, dim)) = self.background_picture() {
+            if desktop {
+                // It is painted already.
+            } else if let Some((art, dim)) = self.background_picture() {
                 let all = ctx.screen;
                 ctx.background().fill(all, 0., css::active().bg_top.unwrap_or(Color::hex(0x141419)));
                 if !self.art.custom_wallpaper(ctx, &self.jobs, &art, dim)
                     && self.extra.graphics != Graphics::Off
+                    && !scope_blocks_backdrop
                 {
                     self.backdrop(ctx, g);
                 }
-            } else if css::active().bg_bottom.is_some() && themes::is_own(&self.extra.theme) && self.extra.graphics == Graphics::Off {
+            } else if css::active().bg_bottom.is_some() && themes::is_own(&self.extra.theme) && (self.extra.graphics == Graphics::Off || scope_blocks_backdrop) {
                 let all = ctx.screen;
                 let theme = css::active();
                 ctx.background().gradient(all, 0., theme.bg_top.unwrap_or(Color::BLACK), theme.bg_bottom.unwrap_or(Color::BLACK), vec2(0.25, 1.));
-            } else if self.extra.graphics == Graphics::Off {
+            } else if self.extra.graphics == Graphics::Off || scope_blocks_backdrop {
                 let all = ctx.screen;
                 ctx.background().fill(all, 0., css::active().bg_top.unwrap_or(Color::hex(0x141419)));
             } else {
@@ -523,7 +673,10 @@ impl Desk {
             self.library_edge(ctx, shelf, edge.filter(|_| hover_t > 0.98), room);
         }
         let finder = expand < 0.5;
-        let field = rect(page.center().x - page.width().min(560.) * 0.5, top, page.width().min(560.), 44.);
+        // While the panel at the right is closed, the button that opens it keeps its corner.
+        let opener = rect(page.right() - 44., top, 44., 44.);
+        let field_w = (page.width() - 2. * (44. + gap) * (1. - pane)).min(560.);
+        let field = rect(page.center().x - field_w * 0.5, top, field_w, 44.);
         let inset = if finder { field.bottom() + 16. } else { top + GUTTER };
         if finder {
             Panel::new("finder", field).padding(4.).corner(Corner::Capsule).show(ctx, |ui| {
@@ -532,6 +685,22 @@ impl Desk {
                 self.search_box(ui, field.width() - 8., tr("Search Mystify"));
                 ui.opacity = opacity;
             });
+            if !side_open {
+                Panel::new("inspector-open", opener).padding(0.).corner(Corner::Capsule).presence(1. - pane).show(ctx, |ui| {
+                    let r = side_button(ui, "open", ui.available().shrink(4.), Icon::SidebarRight, tr("Open panel"));
+                    if r.hovered {
+                        tooltip(ui.ctx, r.id, r.rect, tr("Open panel"))
+                    }
+                    if r.clicked() {
+                        // Lyrics that already fill the page need no second place.
+                        self.v.pane = match self.v.last_pane {
+                            Pane::None => Pane::Queue,
+                            Pane::Lyrics if self.v.lyrics_open => Pane::Queue,
+                            pane => pane,
+                        }
+                    }
+                });
+            }
         }
         let bar_w = lerp(page.width().min(PLAYER), whole, wide);
         let small = bar_w < playback::COMPACT_BAR;
@@ -545,9 +714,30 @@ impl Desk {
             if finder { field } else { Rect::default() },
             if list_find { list_find_rect } else { Rect::default() },
             if auto_hide && hover_t > 0.05 { shelf } else { Rect::default() },
+            if finder && !side_open { opener } else { Rect::default() },
         ];
-        self.content(ctx, page, (1. - expand * 2.).max(0.), (inset, bar_h + gap + 20.), (28., 72.), lang_alpha, lang_slide);
-        self.v.page_targets = self.v.right_targets.len();
+        let glass_lyrics = self.v.lyrics_open && expand < 0.5;
+        if let (true, Some(song)) = (glass_lyrics, self.audio.now_playing.clone()) {
+            // The bar gets its second row at once, the lines make room for it smoothly.
+            let bar_room = ctx.animate(Id::new("glass-lyrics-bar"), bar_h, SLIDE);
+            let lyrics_box = Rect {
+                min: vec2(page.left(), inset),
+                max: vec2(page.right(), (bar.bottom() - bar_room - 12.).max(inset + 120.)),
+            };
+            region(ctx, "glass-lyrics-page", lyrics_box, |ui| {
+                ui.opacity = (1. - expand * 2.).max(0.) * lang_alpha;
+                // Without steps, as the panels at the sides slide.
+                let pad = (lyrics_box.width() * 0.06).clamp(16., 44.);
+                self.verse(ui, lyrics_box.shrink2(vec2(pad, 8.)), &song, self.audio.position_ms, true);
+                if icon(ui, "close-glass-lyrics", sub(lyrics_box, lyrics_box.width() - 40., 4., 36., 36.), Icon::Close, tr("Close panel"), false) {
+                    self.v.lyrics_open = false;
+                }
+            });
+            self.v.page_targets = self.v.right_targets.len();
+        } else {
+            self.content(ctx, page, (1. - expand * 2.).max(0.), (inset, bar_h + gap + 20.), (28., 72.), lang_alpha, lang_slide);
+            self.v.page_targets = self.v.right_targets.len();
+        }
         if auto_hide {
             if hover_t > 0.005 {
                 let overlay_mat = Material { dark_range: (0.06, 0.22), ..ctx.theme.thick };
@@ -596,7 +786,8 @@ impl Desk {
         self.recent_searches(ctx);
         self.library_menu(ctx);
         self.rail_menu(ctx);
-        self.more_menu(ctx, if expand > 0.5 { f32::MAX } else { bar_w })
+        self.more_menu(ctx, if expand > 0.5 { f32::MAX } else { bar_w });
+        self.pitch_popup(ctx)
     }
     /// Folds the library where the window has no room for it. `most` is what it may take while no
     /// side panel is open. Returns its edge, unless that is stuck, and the room there is for it.
@@ -693,7 +884,7 @@ impl Desk {
         let layer = ctx.layer(Id::new("library-peek"), Order::Bar);
         let mid_y = (top + bottom) * 0.5;
         let pill = Rect::from_center_size(vec2(5.5, mid_y), vec2(3., 56.));
-        ctx.painter(layer, ctx.screen).fill(pill, Corner::Capsule, Color::white(0.24 * hidden));
+        ctx.painter(layer, ctx.screen).fill(pill, Corner::Capsule, tone(0.24 * hidden));
     }
     /// The drag handle between the page and the right side panel.
     pub fn inspector_edge(&mut self, ctx: &mut Context, panel: Rect, r: Option<Response>, room: f32) {
@@ -705,7 +896,7 @@ impl Desk {
         let mut ui = Ui::new(ctx, layer, r.id, a);
         let t = ui.ctx.animate_bool(r.id.with("hover"), r.hovered || r.held, Tuning::SNAP);
         let line = Rect::from_center_size(vec2(panel.left() - gap * 0.5, a.center().y), vec2(3., (a.height() - 2. * self.look.radius).max(24.)));
-        ui.painter().fill(line, Corner::Capsule, Color::white(0.32 * t));
+        ui.painter().fill(line, Corner::Capsule, tone(0.32 * t));
         ui.focus_ring(r.id, line, 5.);
         if let Some(n) = ui.access(r.id, rust_glass::accessibility::Role::Slider, a) {
             let max = room.min(INSPECTOR_MAX).max(INSPECTOR_MIN);
@@ -720,6 +911,10 @@ impl Desk {
     }
     /// Resizes the library while its edge is held, or with the arrow keys. A press without a drag
     /// opens a folded one.
+    /// Whether the theme puts the library on the right. One that hides itself comes from the left edge.
+    pub fn library_on_right(&self) -> bool {
+        css::spotify() && css::active().parts.get(css::Part::Library) == 1 && !self.extra.auto_hide_sidebar
+    }
     fn pull_library(&mut self, ctx: &mut Context, room: f32) -> Response {
         let id = Id::new("library-edge");
         let layer = ctx.layer(id, Order::Bar);
@@ -732,17 +927,18 @@ impl Desk {
         if r.pressed {
             self.v.library_pull = now
         } else if r.held && r.delta.x != 0. {
-            self.v.library_pull += r.delta.x;
+            self.v.library_pull += if self.library_on_right() { -r.delta.x } else { r.delta.x };
             to = Some(self.v.library_pull)
         } else if r.released && folded {
             unfold = (self.v.library_pull - RAIL).abs() < 4.
         }
-        if r.focused && folded && (ctx.input.take_key(Key::Right) || ctx.input.take_key(Key::Enter)) {
+        let (wider, narrower) = if self.library_on_right() { (Key::Left, Key::Right) } else { (Key::Right, Key::Left) };
+        if r.focused && folded && (ctx.input.take_key(wider) || ctx.input.take_key(Key::Enter)) {
             unfold = true
         } else if r.focused && !folded {
-            if ctx.input.take_key(Key::Right) {
+            if ctx.input.take_key(wider) {
                 to = Some(now + 20.)
-            } else if ctx.input.take_key(Key::Left) {
+            } else if ctx.input.take_key(narrower) {
                 // A step below the narrowest is as far as the covers.
                 to = Some(if now > SHELF_MIN { (now - 20.).max(SHELF_MIN) } else { RAIL })
             }
@@ -765,14 +961,15 @@ impl Desk {
     /// The gap between the library and the page. It shows a line while it can be dragged.
     pub fn library_edge(&mut self, ctx: &mut Context, shelf: Rect, r: Option<Response>, room: f32) {
         let gap = self.look.gap;
-        let a = rect(shelf.right() - 4., shelf.top(), gap + 4., shelf.height());
+        let on_right = self.library_on_right();
+        let a = rect(if on_right { shelf.left() - gap } else { shelf.right() - 4. }, shelf.top(), gap + 4., shelf.height());
         self.v.library_edge = if r.is_some() { a } else { Rect::default() };
         let Some(r) = r else { return };
         let layer = ctx.layer(r.id, Order::Bar);
         let mut ui = Ui::new(ctx, layer, r.id, a);
         let t = ui.ctx.animate_bool(r.id.with("hover"), r.hovered || r.held, Tuning::SNAP);
-        let line = Rect::from_center_size(vec2(shelf.right() + gap * 0.5, a.center().y), vec2(3., a.height() - 2. * self.look.radius));
-        ui.painter().fill(line, Corner::Capsule, Color::white(0.32 * t));
+        let line = Rect::from_center_size(vec2(if on_right { shelf.left() - gap * 0.5 } else { shelf.right() + gap * 0.5 }, a.center().y), vec2(3., a.height() - 2. * self.look.radius));
+        ui.painter().fill(line, Corner::Capsule, tone(0.32 * t));
         ui.focus_ring(r.id, line, 5.);
         if let Some(p) = r.pointer.filter(|_| r.hovered && self.v.rail) {
             beside(&mut ui, r.id, Rect::from_center_size(vec2(line.right(), p.y), Vec2::ZERO), tr("Open library"))
@@ -785,9 +982,11 @@ impl Desk {
     /// Menus, dialogs and the DJ, above whatever the layout has drawn.
     fn overlays(&mut self, ctx: &mut Context, show_news: bool) {
         self.dj_panel(ctx);
+        self.save_menu(ctx);
         self.menu(ctx);
         self.credits_modal(ctx);
         self.artist_modal(ctx);
+        self.local_lyrics_modal(ctx);
         if !css::spotify() {
             self.mix_editor(ctx);
         } else {
@@ -800,6 +999,9 @@ impl Desk {
             }
         } else {
             self.updater.show(ctx, self.extra.reduce);
+            if self.news.is_none() && !self.updater.visible() {
+                self.new_year_2027_modal(ctx);
+            }
         }
         self.dj_dismiss(ctx);
         self.draw_song_drag_preview(ctx);
@@ -1040,6 +1242,15 @@ impl Desk {
         self.v.search_at = None;
         self.v.search_history_open = false;
         let q = self.v.query.trim().to_owned();
+        if mystify_core::jam::parse_jam_link(&q, false).is_some() {
+            ui.ctx.set_focus(None);
+            self.v.query.clear();
+            self.v.pane = Pane::Connect;
+            self.v.jam.join_input = q;
+            self.v.jam.join_box_open = true;
+            self.preview_jam_link(ui.ctx);
+            return;
+        }
         if let Some(route) = Route::link(&q) {
             ui.ctx.set_focus(None);
             self.go(route)
@@ -1134,6 +1345,63 @@ impl Desk {
             self.close_playlist_find(ctx);
         }
     }
+}
+
+fn is_track_recent(item: &RecentItem) -> bool {
+    item.kind == EntityKind::Track || item.uri.starts_with("spotify:track:")
+}
+
+fn fallback_recent_track(item: &RecentItem) -> Track {
+    Track {
+        uri: item.uri.clone(),
+        title: item.title.clone(),
+        artist_names: item.subtitle.clone(),
+        art: item.art.clone(),
+        color: item.color,
+        playable: true,
+        ..Track::default()
+    }
+}
+
+fn recent_item_menu_with(item: &RecentItem, resolve: impl FnOnce() -> Track) -> Option<menus::Menu> {
+    if is_track_recent(item) {
+        Some(menus::Menu::track(resolve(), None))
+    } else if item.kind == EntityKind::Artist || item.uri.starts_with("spotify:artist:") {
+        Some(menus::Menu::artist(ArtistRef {
+            uri: item.uri.clone(),
+            name: item.title.clone(),
+        }))
+    } else if Route::link(&item.uri).is_some() {
+        Some(menus::Menu::Details(item.uri.clone(), item.title.clone(), false))
+    } else {
+        None
+    }
+}
+
+impl Desk {
+    pub(crate) fn recent_item_track(&self, item: &RecentItem) -> Track {
+        if let Some(t) = self.audio.now_playing.as_ref().filter(|t| t.uri == item.uri) {
+            return t.clone();
+        }
+        if let Ok(cache) = self.jobs.tracks.lock() {
+            if let Some(t) = cache.get(&item.uri) {
+                return t.clone();
+            }
+        }
+        for page in self.pages.values() {
+            if let Some((_, _, tracks)) = page.playback() {
+                if let Some(t) = tracks.iter().find(|t| t.uri == item.uri) {
+                    return t.clone();
+                }
+            }
+        }
+        fallback_recent_track(item)
+    }
+
+    fn recent_item_menu(&self, item: &RecentItem) -> Option<menus::Menu> {
+        recent_item_menu_with(item, || self.recent_item_track(item))
+    }
+
     /// What was opened from the search before, below its field while that is empty.
     pub fn recent_searches(&mut self, ctx: &mut Context) {
         const LINE: f32 = 52.;
@@ -1163,6 +1431,7 @@ impl Desk {
         let loading = self.v.history_loading;
         let (mut gone, mut clear) = (None, false);
         let mut opened: Option<(RecentItem, Rect)> = None;
+        let mut context_menu: Option<menus::Menu> = None;
         Panel::new("recent-searches", panel).presence(t).order(Order::Window).padding(12.).corner(self.look.radius).show(ctx, |ui| {
             ui.opacity *= t;
             ui.enabled = open;
@@ -1179,14 +1448,28 @@ impl Desk {
                         let item = &items[i];
                         let b = row(ui, LINE);
                         let title = item_title(&item.uri, &item.title);
-                        let (r, _) = hit(ui, ("recent", &item.uri), b, title);
+                        let r = row_hit(ui, ("recent", &item.uri), b, title);
                         let inside = ui.ctx.input.pointer.is_some_and(|p| b.contains(p) && ui.clip.contains(p));
-                        let h = ui.ctx.animate_bool(r.id.with("inside"), inside, Tuning::SNAP);
-                        ui.painter().fill(b, 12., Color::white(0.08 * h));
+                        let h = self.extra.row_hover(ui.ctx, r.id, inside);
+                        ui.painter().fill(b, 12., tone(0.08 * h));
+                        let is_track = is_track_recent(item);
                         let person = item.uri.starts_with("spotify:user:");
                         let round = item.kind == EntityKind::Artist || person || item.uri.starts_with("spotify:author:");
                         let art = sub(b, 6., 6., 40., 40.);
                         self.cover(ui, art, &item.art, round, if person { Icon::User } else { Icon::Music });
+                        if is_track && h > 0.01 {
+                            let glyph = if self.audio.is_playing() && self.current(&item.uri) { Icon::Pause } else { Icon::Play };
+                            ui.painter().fill(art, 6., Color::black(0.45 * h));
+                            ui.painter().icon(art.center(), 18., glyph, WHITE.fade(h));
+                        }
+                        if b.intersects(&ui.clip) {
+                            if let Some(menu) = self.recent_item_menu(item) {
+                                self.v.right_targets.push((b, menu.clone()));
+                                if r.secondary_clicked {
+                                    context_menu = Some(menu);
+                                }
+                            }
+                        }
                         text(ui, sub(b, 58., 6., b.width() - 104., 22.), title, 14.5, Weight::Semibold, WHITE);
                         text(ui, sub(b, 58., 28., b.width() - 104., 18.), &i18n::subtitle(&item.subtitle), 12.5, Weight::Regular, MUTED);
                         let old = ui.opacity;
@@ -1210,16 +1493,30 @@ impl Desk {
         if clear {
             self.clear_history()
         }
-        if let Some((item, from)) = opened {
+        if let Some(menu) = context_menu {
+            self.v.search_history_open = false;
+            self.popup(ctx, menu);
+        } else if let Some((item, from)) = opened {
             ctx.set_focus(None);
-            match Route::link(&item.uri) {
-                Some(route) => {
-                    let round = item.kind == EntityKind::Artist;
-                    if !self.morph_open_overlay(route.clone(), item.art, round, Icon::Music, from) {
-                        self.go(route)
-                    }
+            self.v.search_history_open = false;
+            if is_track_recent(&item) {
+                if self.current(&item.uri) {
+                    self.toggle();
+                } else {
+                    let track = self.recent_item_track(&item);
+                    self.single(&track);
                 }
-                None => self.go(Route::Search(item.title)),
+                self.remember_history(item);
+            } else {
+                match Route::link(&item.uri) {
+                    Some(route) => {
+                        let round = item.kind == EntityKind::Artist;
+                        if !self.morph_open_overlay(route.clone(), item.art, round, Icon::Music, from) {
+                            self.go(route)
+                        }
+                    }
+                    None => self.go(Route::Search(item.title)),
+                }
             }
         }
     }
@@ -1228,32 +1525,161 @@ impl Desk {
         for (i, ic, label, on) in [(0., Icon::ChevronLeft, "Back", !self.v.past.is_empty()), (1., Icon::ChevronRight, "Forward", !self.v.forward.is_empty())] {
             let b = sub(a, i * w, 0., w, a.height());
             if !on {
-                ui.painter().icon(b.center(), 19., ic, Color::white(0.26))
+                ui.painter().icon(b.center(), 19., ic, tone(0.26))
             } else if icon(ui, label, b, ic, tr(label), false) {
                 if i == 0. { self.history_back() } else { self.history_forward() }
             }
         }
     }
-    /// The listener's picture, which opens the settings.
+    /// Celebratory glass welcome card shown once on Jan 1 or Jan 2, 2027 to users who haven't seen it yet.
+    fn new_year_2027_modal(&mut self, ctx: &mut Context) {
+        if !self.v.new_year_card {
+            return;
+        }
+        let now = ctx.time;
+        let open = *self.v.new_year_card_opened.get_or_insert(now);
+        let t = if ctx.theme.reduce_motion {
+            1.
+        } else {
+            stage::phase(now, open, 0.28)
+        };
+        if t < 1. {
+            ctx.request_repaint();
+        }
+        let screen = ctx.screen;
+        let w = (screen.width() - 48.).min(460.).max(300.);
+        let h = 296.;
+        let area = Rect::from_center_size(screen.center() + vec2(0., 12. * (1. - t)), vec2(w, h));
+        let scrim = ctx.layer(Id::new("new-year-2027-scrim"), Order::Modal);
+        ctx.interact(Id::new("new-year-2027-block"), screen, screen, scrim, Sense::Click);
+        let blur = !ctx.theme.reduce_motion && ctx.quality != Quality::Low;
+        let mut p = ctx.painter(scrim, screen);
+        if blur && t > 0.01 {
+            p.blur(screen, 0., 5. * t);
+        }
+        p.fill(screen, 0., Color::black(0.56 * t));
+        drop(p);
+
+        // Guard against stray clicks or keys from a just-closed modal dismissing this card before it is seen.
+        let can_quick_dismiss = now - open >= 0.45;
+        let mut dismiss = can_quick_dismiss
+            && (ctx.input.take_key(Key::Escape)
+                || ctx.input.take_key(Key::Enter)
+                || ctx.pressed_outside(area));
+        let accent = accent_color();
+        Panel::new("new-year-2027-card", area)
+            .order(Order::Popup)
+            .presence(t)
+            .padding(24.)
+            .corner(24.)
+            .show(ctx, |ui| {
+                ui.spacing = 0.;
+                let av = ui.available();
+                // Subtle warm celebration glow behind the emblem.
+                let halo = Rect::from_center_size(vec2(av.center().x, av.top() + 34.), Vec2::splat(72.));
+                ui.painter().fill(halo, Corner::Capsule, accent.fade(0.18));
+                ui.painter().stroke(halo, Corner::Capsule, 1.5, accent.fade(0.45));
+                ui.painter().icon(halo.center(), 30., Icon::Sparkles, accent.lerp(WHITE, 0.35));
+
+                ui.space(82.);
+                let badge_text = "2027";
+                let bw = ui.ctx.measure(badge_text, 12., Weight::Bold).x + 22.;
+                let brow = row(ui, 24.);
+                let brect = Rect::from_center_size(brow.center(), vec2(bw, 22.));
+                ui.painter().fill(brect, Corner::Capsule, accent.fade(0.22));
+                center(ui, brect, badge_text, 12., Weight::Bold, accent.lerp(WHITE, 0.45));
+
+                ui.space(8.);
+                let title_r = row(ui, 34.);
+                center(ui, title_r, tr("Happy New Year 2027!"), 24., Weight::Bold, WHITE);
+
+                ui.space(8.);
+                let body = tr("Thank you for listening with Mystify and being part of the community. Wishing you great music and an amazing 2027 ahead!");
+                let style = TextStyle::new(14.)
+                    .weight(Weight::Regular)
+                    .wrap((av.width() - 12.).max(180.))
+                    .align(TextAlign::Center);
+                let laid = ui.layout_text(body, &style);
+                let body_r = row(ui, laid.size.y.max(40.));
+                ui.painter().text(
+                    vec2(body_r.center().x - laid.size.x * 0.5, body_r.top()),
+                    &laid,
+                    muted_color().lerp(text_color(), 0.35),
+                );
+
+                ui.space(18.);
+                let btn_label = tr("Start listening");
+                let btn_w = button_width(ui, btn_label, 14., 48., 168.);
+                let btn_row = row(ui, 40.);
+                let btn_rect = Rect::from_center_size(btn_row.center(), vec2(btn_w, 40.));
+                if pill(ui, "new-year-2027-dismiss", btn_rect, btn_label, Some(Icon::Sparkles), true) {
+                    dismiss = true;
+                }
+            });
+
+        if dismiss {
+            self.v.new_year_card = false;
+            self.v.new_year_card_opened = None;
+            self.extra.new_year_2027_welcome_seen = true;
+            self.extra.new_year_2027_card_seen = true;
+            self.extra.new_year_2027_shown = true;
+            self.save();
+            ctx.request_repaint();
+        }
+    }
+
+    /// The listener's picture, which opens the settings. Right-click toggles Private session.
     pub fn me(&mut self, ui: &mut Ui, a: Rect) {
-        let (r, h) = hit(ui, "me", a, tr("Profile and settings"));
+        let label = if self.extra.private_session {
+            tr("Private session · Click for settings, right-click to turn off")
+        } else {
+            tr("Profile and settings · Right-click for Private session")
+        };
+        let (r, h) = hit(ui, "me", a, label);
         let art = match self.pages.get(&Route::Profile).map(AsRef::as_ref) {
             Some(Page::Profile(p)) => p.avatar.clone(),
             _ => ImageSet::default(),
         };
         self.cover(ui, a, &art, true, Icon::User);
         let on = self.route == Route::Settings;
-        ui.painter().stroke(a.expand(2.), Corner::Capsule, 1.5, Color::white(h * 0.8).lerp(accent_color(), on as u8 as f32));
-        if r.hovered && self.v.rail {
-            beside(ui, r.id, a, tr("Profile and settings"))
-        } else if r.hovered {
-            tooltip(ui.ctx, r.id, a, tr("Profile and settings"))
+        let ring = if self.extra.private_session {
+            Color::hex(0x4ea1ff)
+        } else {
+            tone(h * 0.8).lerp(accent_color(), on as u8 as f32)
+        };
+        ui.painter().stroke(a.expand(2.), Corner::Capsule, if self.extra.private_session { 2. } else { 1.5 }, ring);
+        if self.extra.private_session {
+            let dot = Rect::from_center_size(vec2(a.right() - 2., a.bottom() - 2.), Vec2::splat(11.));
+            let mut p = ui.painter();
+            p.fill(dot.expand(1.5), Corner::Capsule, Color::hex(0x0c0d14));
+            p.fill(dot, Corner::Capsule, Color::hex(0x4ea1ff));
+            p.icon(dot.center(), 7.5, Icon::Eye, Color::hex(0x090d16));
         }
-        if r.clicked() {
-            if self.route != Route::Settings {
-                self.v.next_transition = Some(Transition::SlideX(1.0));
+        if r.hovered && self.v.rail {
+            beside(ui, r.id, a, label)
+        } else if r.hovered {
+            tooltip(ui.ctx, r.id, a, label)
+        }
+        if r.secondary_clicked {
+            let next = !self.extra.private_session;
+            self.set_private_session(next);
+            ui.ctx.toast(
+                Some(Icon::Eye),
+                if next {
+                    tr("Private session enabled")
+                } else {
+                    tr("Private session disabled")
+                },
+            );
+        } else if r.clicked() {
+            if self.extra.compact_header_menu {
+                self.popup(ui.ctx, menus::Menu::ProfileMenu);
+            } else {
+                if self.route != Route::Settings {
+                    self.v.next_transition = Some(Transition::SlideX(1.0));
+                }
+                self.go(Route::Settings)
             }
-            self.go(Route::Settings)
         }
     }
 }
@@ -1305,5 +1731,62 @@ mod tests {
         // Open + context menu active while pointer moves away -> stays pinned open
         let (open, leave, _) = step_hover_sidebar(true, None, Some(vec2(500., 400.)), 40., 800., 300., false, true, 3.0);
         assert!(open && leave.is_none());
+    }
+
+    #[test]
+    fn recent_search_items_build_track_and_artist_menus() {
+        let track_item = RecentItem {
+            uri: "spotify:track:abc".into(),
+            kind: EntityKind::Track,
+            title: "Song".into(),
+            subtitle: "Artist".into(),
+            ..RecentItem::default()
+        };
+        assert!(is_track_recent(&track_item));
+        let fallback = fallback_recent_track(&track_item);
+        assert_eq!(fallback.uri, "spotify:track:abc");
+        assert_eq!(fallback.title, "Song");
+        assert_eq!(fallback.artist_names, "Artist");
+        assert!(fallback.playable);
+        assert!(matches!(
+            recent_item_menu_with(&track_item, || fallback.clone()),
+            Some(menus::Menu::Song(t, None)) if t.uri == "spotify:track:abc"
+        ));
+
+        let artist_item = RecentItem {
+            uri: "spotify:artist:xyz".into(),
+            kind: EntityKind::Artist,
+            title: "Band".into(),
+            ..RecentItem::default()
+        };
+        assert!(!is_track_recent(&artist_item));
+        assert!(matches!(
+            recent_item_menu_with(&artist_item, Track::default),
+            Some(menus::Menu::Artist { uri, name }) if uri == "spotify:artist:xyz" && name == "Band"
+        ));
+
+        let album_item = RecentItem {
+            uri: "spotify:album:123".into(),
+            kind: EntityKind::Album,
+            title: "Record".into(),
+            ..RecentItem::default()
+        };
+        assert!(matches!(
+            recent_item_menu_with(&album_item, Track::default),
+            Some(menus::Menu::Details(uri, name, false)) if uri == "spotify:album:123" && name == "Record"
+        ));
+    }
+
+    #[test]
+    fn shift_l_does_not_collide_with_plain_lyrics_shortcut() {
+        use rust_glass::input::Modifiers;
+        let is_plain = |k: Key, m: Modifiers, target: Key| k == target && !m.command && !m.alt && !m.shift;
+        let is_cmd = |k: Key, m: Modifiers, target: Key| k == target && m.command && !m.shift && !m.alt;
+        let shift = Modifiers { shift: true, ..Default::default() };
+        let cmd_shift = Modifiers { command: true, shift: true, ..Default::default() };
+        assert!(!is_plain(Key::Char('l'), shift, Key::Char('l')));
+        assert!(is_plain(Key::Char('l'), Modifiers::default(), Key::Char('l')));
+        assert!(!is_cmd(Key::Char('k'), cmd_shift, Key::Char('k')));
+        assert!(is_cmd(Key::Char('k'), Modifiers { command: true, ..Default::default() }, Key::Char('k')));
     }
 }

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 /// Installed copies are called `Mystify.exe` (or legacy `Stopify.exe`), downloaded ones carry the version in their name.
 #[cfg(any(windows, test))]
-fn player_file(path: &std::path::Path) -> bool {
+pub(crate) fn player_file(path: &std::path::Path) -> bool {
     let name = path.to_string_lossy().to_ascii_lowercase();
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
     name.strip_suffix(".exe")
@@ -16,7 +16,7 @@ fn player_file(path: &std::path::Path) -> bool {
 }
 
 #[cfg(windows)]
-pub use imp::close_running;
+pub use imp::{close_running, mark, send_link};
 pub use imp::Guard;
 
 pub enum Start {
@@ -57,7 +57,7 @@ mod imp {
         path::{Path, PathBuf},
     };
     use windows::{
-        core::{BOOL, HSTRING, PWSTR},
+        core::{w, BOOL, HSTRING, PCWSTR, PWSTR},
         Win32::{
             Foundation::{
                 CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM,
@@ -70,15 +70,23 @@ mod imp {
                 PROCESS_TERMINATE,
             },
             UI::WindowsAndMessaging::{
-                BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowTextW,
+                BringWindowToTop, EnumWindows, GetForegroundWindow, GetPropW, GetWindowTextW,
                 GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
-                SetForegroundWindow, ShowWindow, SwitchToThisWindow, SW_RESTORE, SW_SHOW, WM_CLOSE,
+                SetForegroundWindow, SetPropW, ShowWindow, SwitchToThisWindow, SW_RESTORE, SW_SHOW, WM_CLOSE,
             },
         },
     };
 
     // Share the lock with older builds during profile migration.
     const MUTEX: &str = "Local\\Stopify.Player.v1";
+
+    /// Marks the window of the player, whose title is the song while one plays.
+    const MARK: PCWSTR = w!("Mystify.Player");
+
+    pub fn mark(window: HWND) {
+        // Any value but null will do.
+        let _ = unsafe { SetPropW(window, MARK, Some(HANDLE(std::ptr::without_provenance_mut(1)))) };
+    }
 
     pub struct Guard(Option<HANDLE>);
 
@@ -132,11 +140,9 @@ mod imp {
         }
         let mut text = [0u16; 64];
         let len = GetWindowTextW(hwnd, &mut text);
-        if len > 0
-            && matches!(
-                String::from_utf16_lossy(&text[..len as usize]).as_str(),
-                "Mystify" | "Stopify"
-            )
+        // Older versions have no mark, only a title.
+        let named = matches!(String::from_utf16_lossy(&text[..len.max(0) as usize]).as_str(), "Mystify" | "Stopify");
+        if (named || !GetPropW(hwnd, MARK).is_invalid())
             && is_player(window_pid(hwnd))
             && !search.found.contains(&hwnd)
         {
@@ -169,6 +175,11 @@ mod imp {
 
     pub fn focus_existing() -> bool {
         player_windows(false).into_iter().any(bring_to_front)
+    }
+
+    /// Lets the open copy show a page.
+    pub fn send_link(link: &str) {
+        let _ = player_windows(false).into_iter().any(|w| crate::tray::request_link(w.0 as isize, link));
     }
 
     fn bring_to_front(hwnd: HWND) -> bool {

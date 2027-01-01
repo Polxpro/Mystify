@@ -12,6 +12,7 @@ use rust_glass::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(windows)]
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
     UI::{
         HiDpi::GetDpiForWindow,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -70,6 +71,7 @@ pub fn native_frame(w: &Window, enabled: bool) {
             let hwnd = HWND(raw.hwnd.get() as _);
             unsafe {
                 if enabled {
+                    let _ = RemoveWindowSubclass(hwnd, Some(whole_screen), WHOLE_SCREEN);
                     let _ = SetWindowSubclass(hwnd, Some(test_frame), 1, 0);
                     // Windows 11 DWM rounds the borderless window corners.
                     let corner: i32 = 2; // DWMWCP_ROUND
@@ -79,19 +81,138 @@ pub fn native_frame(w: &Window, enabled: bool) {
                         (&corner as *const i32).cast(),
                         std::mem::size_of::<i32>() as u32,
                     );
+                    let border: u32 = 0xFFFF_FFFF; // DWMWA_COLOR_DEFAULT
+                    let _ = DwmSetWindowAttribute(
+                        hwnd.0 as isize,
+                        34, // DWMWA_BORDER_COLOR
+                        (&border as *const u32).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    );
                 } else {
                     let _ = RemoveWindowSubclass(hwnd, Some(test_frame), 1);
+                    let _ = SetWindowSubclass(hwnd, Some(whole_screen), WHOLE_SCREEN, 0);
+                    // True edge-to-edge fullscreen: disable Windows 11 rounded corners and 1px DWM border.
+                    let corner: i32 = 1; // DWMWCP_DONOTROUND
+                    let _ = DwmSetWindowAttribute(
+                        hwnd.0 as isize,
+                        33, // DWMWA_WINDOW_CORNER_PREFERENCE
+                        (&corner as *const i32).cast(),
+                        std::mem::size_of::<i32>() as u32,
+                    );
+                    let border: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
+                    let _ = DwmSetWindowAttribute(
+                        hwnd.0 as isize,
+                        34, // DWMWA_BORDER_COLOR
+                        (&border as *const u32).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    );
                 }
             }
         }
     }
 }
 
+/// Ensures borderless fullscreen spans the full monitor rect edge-to-edge on Windows
+/// without leaving thin DWM borders or work-area gaps after transitioning from maximized state.
+#[cfg(windows)]
+pub fn snap_fullscreen(w: &Window) {
+    if let Ok(handle) = w.window_handle() {
+        if let RawWindowHandle::Win32(raw) = handle.as_raw() {
+            let hwnd = HWND(raw.hwnd.get() as _);
+            unsafe {
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r).is_ok() {
+                    let mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        let m = mi.rcMonitor;
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            m.left,
+                            m.top,
+                            m.right - m.left,
+                            m.bottom - m.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn snap_fullscreen(_w: &Window) {}
+
 /// The page reaches under a clear title bar, which the traffic lights share with an empty toolbar.
 /// Full screen goes without the toolbar: there it would lie over the page.
 #[cfg(target_os = "macos")]
 pub fn native_frame(w: &Window, enabled: bool) {
+    zoom_on_double_click();
     title_bar(w, true, enabled)
+}
+
+/// What a double click on the title bar does, from `AppleActionOnDoubleClick` in System Settings.
+#[cfg(target_os = "macos")]
+fn double_click_action(setting: Option<&str>) -> Option<Action> {
+    match setting {
+        Some("None") => None,
+        Some("Minimize") => Some(Action::Minimize),
+        // Unset, "Maximize", and "Fill".
+        _ => Some(Action::Maximize),
+    }
+}
+
+/// The system does not zoom a window whose page lies under the title bar, so do it here.
+/// The mini player has an ordinary title bar and is left alone.
+#[cfg(target_os = "macos")]
+fn zoom_on_double_click() {
+    use objc2_app_kit::{NSEvent, NSEventMask, NSWindowButton, NSWindowStyleMask};
+    use objc2_foundation::{ns_string, NSUserDefaults};
+
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    ONCE.call_once(|| {
+        let handler = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+            let pass = event.as_ptr();
+            let event = unsafe { event.as_ref() };
+            if event.clickCount() != 2 {
+                return pass;
+            }
+            let Some(window) = event.window(mtm) else {
+                return pass;
+            };
+            let mask = window.styleMask();
+            if !mask.contains(NSWindowStyleMask::FullSizeContentView) || mask.contains(NSWindowStyleMask::FullScreen) {
+                return pass;
+            }
+            let (p, page) = (event.locationInWindow(), window.contentLayoutRect());
+            let lights = window
+                .standardWindowButton(NSWindowButton::ZoomButton)
+                .map_or(0., |b| b.frame().origin.x + b.frame().size.width);
+            if p.y < page.origin.y + page.size.height || p.x <= lights {
+                return pass;
+            }
+            let setting = NSUserDefaults::standardUserDefaults()
+                .stringForKey(ns_string!("AppleActionOnDoubleClick"))
+                .map(|s| s.to_string());
+            match double_click_action(setting.as_deref()) {
+                Some(Action::Minimize) => window.miniaturize(None),
+                Some(_) => window.zoom(None),
+                None => {}
+            }
+            // Kept from the window, so the system can never zoom it back.
+            std::ptr::null_mut()
+        });
+        // Stays for the life of the app: the monitor is only removed on request.
+        let _ = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown, &handler) };
+    });
 }
 
 /// The controls of the mini player reach into the corners, so it keeps an ordinary title bar.
@@ -149,6 +270,49 @@ fn title_bar(w: &Window, clear: bool, toolbar: bool) {
 pub fn native_frame(_w: &Window, _enabled: bool) {}
 
 #[cfg(windows)]
+unsafe fn fit_maximized_to_work_area(hwnd: HWND, hint: Option<&RECT>) {
+    let mon = match hint {
+        Some(r) => MonitorFromRect(r, MONITOR_DEFAULTTONEAREST),
+        None => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+    };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+        let work = mi.rcWork;
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            work.left,
+            work.top,
+            work.right - work.left,
+            work.bottom - work.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// 1 is `test_frame`, 2 the tray.
+#[cfg(windows)]
+const WHOLE_SCREEN: usize = 3;
+
+/// Full screen: the page fills the window. A maximized window stays one in full screen, and winit
+/// would keep its page off the taskbar, which leaves a black strip there.
+#[cfg(windows)]
+unsafe extern "system" fn whole_screen(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, _: usize) -> LRESULT {
+    // Only full screen has no caption style. On the way out winit brings it back before the size.
+    let bare = || GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 == 0;
+    if msg == WM_NCCALCSIZE && wp.0 != 0 && bare() {
+        return LRESULT(0);
+    }
+    if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(whole_screen), id);
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+#[cfg(windows)]
 unsafe extern "system" fn test_frame(
     hwnd: HWND,
     msg: u32,
@@ -159,6 +323,41 @@ unsafe extern "system" fn test_frame(
 ) -> LRESULT {
     if msg == WM_NCDESTROY {
         let _ = RemoveWindowSubclass(hwnd, Some(test_frame), id);
+    }
+    if msg == WM_GETMINMAXINFO && lp.0 != 0 {
+        let res = DefSubclassProc(hwnd, msg, wp, lp);
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            let mmi = &mut *(lp.0 as *mut MINMAXINFO);
+            let work = mi.rcWork;
+            let full = mi.rcMonitor;
+            mmi.ptMaxPosition.x = work.left - full.left;
+            mmi.ptMaxPosition.y = work.top - full.top;
+            mmi.ptMaxSize.x = work.right - work.left;
+            mmi.ptMaxSize.y = work.bottom - work.top;
+        }
+        return res;
+    }
+    if msg == WM_EXITSIZEMOVE && IsZoomed(hwnd).as_bool() {
+        let res = DefSubclassProc(hwnd, msg, wp, lp);
+        fit_maximized_to_work_area(hwnd, None);
+        return res;
+    }
+    if msg == WM_DPICHANGED && lp.0 != 0 {
+        let was_zoomed = IsZoomed(hwnd).as_bool();
+        let suggested = *(lp.0 as *const RECT);
+        let res = DefSubclassProc(hwnd, msg, wp, lp);
+        if was_zoomed && IsZoomed(hwnd).as_bool() {
+            fit_maximized_to_work_area(hwnd, Some(&suggested));
+        }
+        return res;
+    }
+    if msg == WM_WINDOWPOSCHANGING {
+        desktop::before_move(hwnd, &*(lp.0 as *const WINDOWPOS));
     }
     if msg == WM_NCHITTEST {
         let mut r = RECT::default();
@@ -545,6 +744,16 @@ mod tests {
             frame_at(&mut c, 2., true, &[E::SecondaryDown]),
             Some(Action::Menu(vec2(320., 30.)))
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn title_bar_double_click_follows_the_system_setting() {
+        for setting in [None, Some("Maximize"), Some("Fill")] {
+            assert_eq!(double_click_action(setting), Some(Action::Maximize));
+        }
+        assert_eq!(double_click_action(Some("Minimize")), Some(Action::Minimize));
+        assert_eq!(double_click_action(Some("None")), None);
     }
 
     #[test]

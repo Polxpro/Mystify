@@ -111,6 +111,18 @@ mod linux {
         }
     }
 
+    /// A song that is loaded but not playing is paused, also one restored at start, which has
+    /// no stream yet (as on Windows).
+    fn status(a: &PlayerState) -> &'static str {
+        if a.now_playing.is_none() {
+            "Stopped"
+        } else if a.is_playing() || a.audio_loading {
+            "Playing"
+        } else {
+            "Paused"
+        }
+    }
+
     fn text_value(s: &str) -> OwnedValue {
         OwnedValue::from(Str::from(s.to_string()))
     }
@@ -268,13 +280,18 @@ mod linux {
         }
         fn play(&self) {
             let a = self.player.snapshot();
-            if !a.is_playing() && !a.audio_loading && a.now_playing.is_some() {
+            if a.now_playing.is_none() {
+                // What the play button does then: start Liked Songs.
+                crate::tray::toggle();
+            } else if !a.is_playing() && !a.audio_loading {
                 self.player.toggle_pause();
             }
         }
         fn play_pause(&self) {
             let a = self.player.snapshot();
-            if a.now_playing.is_some() {
+            if a.now_playing.is_none() {
+                crate::tray::toggle();
+            } else {
                 self.player.toggle_pause();
             }
         }
@@ -283,15 +300,22 @@ mod linux {
         }
         fn seek(&self, offset: i64) {
             let a = self.player.snapshot();
+            if a.audio_loading {
+                return;
+            }
             let current = a.position_ms as i64;
             let maximum = a.duration_ms as i64;
             let target = current
                 .saturating_add(offset / 1000)
                 .clamp(0, maximum.max(0));
-            self.player.seek_ms(target as u64);
+            self.player.seek_ms_guarded(a.playback_generation, target as u64);
             self.lock_state().pending_seek = Some(target.saturating_mul(1000));
         }
         fn set_position(&self, track_id: ObjectPath<'_>, position: i64) {
+            let a = self.player.snapshot();
+            if a.audio_loading {
+                return;
+            }
             let duration_ms = {
                 let state = self.lock_state();
                 if state.track_id != track_id.as_str() {
@@ -301,7 +325,7 @@ mod linux {
             };
             let maximum = duration_ms.saturating_mul(1000) as i64;
             let target = position.clamp(0, maximum.max(0));
-            self.player.seek_ms((target / 1000) as u64);
+            self.player.seek_ms_guarded(a.playback_generation, (target / 1000) as u64);
             self.lock_state().pending_seek = Some(target);
         }
     }
@@ -386,15 +410,7 @@ mod linux {
             let track_changed = uri != self.last_uri;
             {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let status = if a.now_playing.is_none() {
-                    "Stopped"
-                } else if a.is_playing() || a.audio_loading {
-                    "Playing"
-                } else if a.paused {
-                    "Paused"
-                } else {
-                    "Stopped"
-                };
+                let status = status(a);
                 if state.status != status {
                     state.status = status;
                     changed.push("PlaybackStatus");
@@ -504,6 +520,19 @@ mod linux {
                 ..state
             };
             assert!(!without_art.metadata().contains_key("mpris:artUrl"));
+        }
+
+        #[test]
+        fn a_restored_song_is_paused_not_stopped() {
+            let mut a = PlayerState::default();
+            assert_eq!(status(&a), "Stopped");
+            a.now_playing = Some(mystify_core::catalog::Track::default());
+            assert_eq!(status(&a), "Paused", "restored at start, no stream yet");
+            a.paused = true;
+            assert_eq!(status(&a), "Paused");
+            a.paused = false;
+            a.playing = true;
+            assert_eq!(status(&a), "Playing");
         }
 
         #[test]
@@ -770,13 +799,38 @@ mod macos {
         None
     }
 
+    fn download(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+        crate::block_on(async {
+            let mut resp = client.get(url).send().await.ok()?.error_for_status().ok()?;
+            if resp.content_length().is_some_and(|len| len > MAX_ART_BYTES as u64) {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.ok()? {
+                if bytes.len().saturating_add(chunk.len()) > MAX_ART_BYTES {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            (!bytes.is_empty()).then_some(bytes)
+        })
+    }
+
+    /// The file of a cover. Blocks, so not for the page.
+    pub fn cover_bytes(art: &str) -> Option<Vec<u8>> {
+        mystify_core::proxy::init_tls();
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().ok()?;
+        download(&client, &normalize_art_url(art)?)
+    }
+
     fn spawn_art_worker() -> (Option<mpsc::Sender<String>>, mpsc::Receiver<(String, Vec<u8>)>) {
         let (req_tx, req_rx) = mpsc::channel::<String>();
         let (res_tx, res_rx) = mpsc::channel::<(String, Vec<u8>)>();
         let spawned = std::thread::Builder::new()
             .name("macos-now-playing-art".into())
             .spawn(move || {
-                let Ok(client) = reqwest::blocking::Client::builder()
+                mystify_core::proxy::init_tls();
+                let Ok(client) = reqwest::Client::builder()
                     .timeout(Duration::from_secs(10))
                     .build()
                 else {
@@ -787,29 +841,9 @@ mod macos {
                     while let Ok(newer) = req_rx.try_recv() {
                         url = newer;
                     }
-                    let Ok(resp) = client.get(&url).send() else {
+                    let Some(bytes) = download(&client, &url) else {
                         continue;
                     };
-                    if !resp.status().is_success() {
-                        continue;
-                    }
-                    if resp
-                        .content_length()
-                        .is_some_and(|len| len > MAX_ART_BYTES as u64)
-                    {
-                        continue;
-                    }
-                    let mut bytes = Vec::new();
-                    if resp
-                        .take((MAX_ART_BYTES + 1) as u64)
-                        .read_to_end(&mut bytes)
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    if bytes.is_empty() || bytes.len() > MAX_ART_BYTES {
-                        continue;
-                    }
                     if res_tx.send((url, bytes)).is_err() {
                         break;
                     }
@@ -959,9 +993,12 @@ mod macos {
                     else {
                         return Status::CommandFailed;
                     };
-                    let duration = p.snapshot().duration_ms;
+                    let a = p.snapshot();
+                    if a.audio_loading {
+                        return Status::Success;
+                    }
                     let target = (unsafe { event.positionTime() }.max(0.0) * 1000.0).round();
-                    p.seek_ms(target.min(duration as f64) as u64);
+                    p.seek_ms_guarded(a.playback_generation, target.min(a.duration_ms as f64) as u64);
                     Status::Success
                 },
             );
@@ -1203,7 +1240,7 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::Media;
+pub use macos::{cover_bytes, Media};
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 pub struct Media {
@@ -1240,26 +1277,34 @@ fn local_cover_bytes(url: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn fetch_art_bytes(client: &reqwest::blocking::Client, url: &str) -> Option<Vec<u8>> {
+fn fetch_art_bytes(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+    if let Some(uri) = url.strip_prefix(mystify_core::local_files::LOCAL_ART_PREFIX) {
+        let path = mystify_core::local_files::path_for_uri(uri)?;
+        let bytes = mystify_core::local_files::cover_art_for_path(&path)?;
+        return (!bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024).then_some(bytes);
+    }
     if let Some(bytes) = local_cover_bytes(url) {
         return Some(bytes);
     }
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return None;
     }
-    let resp = client
-        .get(url)
-        .header("User-Agent", "Spotify/1.3.14.3042")
-        .send()
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let bytes = resp.bytes().ok()?;
-    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
-        return None;
-    }
-    Some(bytes.to_vec())
+    crate::block_on(async {
+        let resp = client
+            .get(url)
+            .header("User-Agent", "Spotify/1.3.14.3042")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+            return None;
+        }
+        Some(bytes.to_vec())
+    })
 }
 
 #[cfg(windows)]
@@ -1342,10 +1387,14 @@ impl Media {
             .PlaybackPositionChangeRequested(&TypedEventHandler::<Controls, Seek>::new(
                 move |_, args| {
                     if let Some(e) = args.as_ref() {
-                        p.seek_ms(
-                            (e.RequestedPlaybackPosition()?.Duration.max(0) as u64 / 10000)
-                                .min(p.snapshot().duration_ms),
-                        )
+                        let snap = p.snapshot();
+                        if !snap.audio_loading {
+                            p.seek_ms_guarded(
+                                snap.playback_generation,
+                                (e.RequestedPlaybackPosition()?.Duration.max(0) as u64 / 10000)
+                                    .min(snap.duration_ms),
+                            )
+                        }
                     }
                     Ok(())
                 },
@@ -1356,10 +1405,11 @@ impl Media {
         std::thread::Builder::new()
             .name("smtc-art".into())
             .spawn(move || {
-                let client = reqwest::blocking::Client::builder()
+                mystify_core::proxy::init_tls();
+                let client = reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(10))
                     .build()
-                    .unwrap_or_else(|_| reqwest::blocking::Client::new());
+                    .unwrap_or_else(|_| reqwest::Client::new());
                 while let Ok(mut job) = req_rx.recv() {
                     // Coalesce rapid skips so we only fetch the latest track's cover.
                     while let Ok(newer) = req_rx.try_recv() {
@@ -1526,4 +1576,16 @@ fn smtc_thumbnail_stream_is_readable_multiple_times() {
         reader.ReadBytes(&mut buf).unwrap();
         assert_eq!(buf.as_slice(), payload);
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn local_art_prefix_for_unknown_uri_returns_none_without_http() {
+    mystify_core::proxy::init_tls();
+    let client = reqwest::Client::new();
+    let url = format!(
+        "{}spotify:local:Unknown:Album:Track:120",
+        mystify_core::local_files::LOCAL_ART_PREFIX
+    );
+    assert!(fetch_art_bytes(&client, &url).is_none());
 }

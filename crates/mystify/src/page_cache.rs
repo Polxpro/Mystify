@@ -30,6 +30,7 @@ fn file(user: &str, r: &Route) -> Option<PathBuf> {
         Route::Library(f) => format!("library {f}"),
         Route::Item(u, 0) if ["album", "artist", "playlist", "show", "collection"].iter().any(|k| u.split(':').any(|p| p == *k)) => u.clone(),
         Route::Profile => "profile".into(),
+        Route::User(u) => format!("user {u}"),
         Route::Releases => "releases".into(),
         _ => return None,
     };
@@ -137,6 +138,28 @@ mod tests {
         let mut left: Vec<_> = files(&dir).into_iter().map(|f| f.2.file_stem().unwrap().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["6", "7", "8", "9"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn user_profile_route_roundtrips_through_disk_cache() {
+        let dir = folder("user");
+        let path = dir.join("u").join("user.json");
+        let page = Page::User(UserProfileView {
+            uri: "spotify:user:alice".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            followers: 42,
+            ..Default::default()
+        });
+        write(&path, &page);
+        match read(&path).unwrap() {
+            Page::User(p) => {
+                assert_eq!(p.username, "alice");
+                assert_eq!(p.followers, 42);
+            }
+            other => panic!("unexpected cached page: {other:?}"),
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

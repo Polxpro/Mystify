@@ -18,6 +18,13 @@ pub struct ExportSummary {
     pub last: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetSignal {
+    pub stop: bool,
+    pub paused: bool,
+    pub probe_seq: u64,
+}
+
 pub enum ExportOutcome {
     Done(ExportSummary),
     Cancelled,
@@ -29,24 +36,31 @@ pub enum Event {
     Account(String, String),
     Saved(String, u64, bool),
     Page(Route, u64, Result<Arc<Page>, &'static str>),
+    PlaylistSignal(String, u64, Result<Arc<Page>, discover_weekly::UpdateError>),
     /// The page as it was the last time, from the disk.
     Known(Route, u64, Page),
     /// `Err(true)` if the server does not have the picture. The bool is true
     /// when the bytes came from a local/disk cache and should show without a fade.
     Art(String, Result<(u32, u32, Vec<u8>, u32, Vec<u8>), bool>, bool),
+    ArtworkDownloaded(Result<String, &'static str>),
     SearchMore(Route, SearchGroup, u64, Result<SearchData, &'static str>),
     Canvas(String, u64, Result<Option<canvas::CanvasInfo>, ()>),
-    Movie(String, u64, Vec<Arc<Vec<u8>>>),
+    Movie(String, u64, (u32, u32), Vec<Arc<Vec<u8>>>),
     History(Option<Vec<RecentItem>>),
+    HistoryArt(Vec<String>, Vec<(String, ImageSet)>),
     Changed(Result<Option<String>, &'static str>),
     Picked(Option<String>),
     Scanned(bool),
-    Cache(Option<u64>),
+    CacheBreakdown(CacheBreakdown),
     ArtistYear(String, Option<u32>),
+    ArtistDiscography(String, Vec<Track>),
     DjAccess(Option<bool>),
+    /// Genres and moods of songs, and whether these are the last. `None` when it failed.
+    Tags(Option<HashMap<String, Vec<String>>>, bool),
     /// Songs for the round of Quick discover with this number.
     Discover(u64, Result<Vec<Track>, &'static str>),
     Radio(String, String, u64, Result<Vec<Track>, &'static str>),
+    PlaylistRecommendations(String, u64, Result<Vec<Track>, ()>),
     LibraryFolder(String, u64, Result<Vec<LibraryItem>, &'static str>),
     Credits(String, Result<TrackCredits, &'static str>),
     Readings(String, Vec<mystify_core::readings::LineReading>),
@@ -60,15 +74,49 @@ pub enum Event {
     PickedExtension(Option<String>),
     PickedBackground(Option<String>),
     PickedTheme(Option<String>),
+    UrlInstalled {
+        is_theme: bool,
+        update_file: Option<String>,
+        result: Result<(String, bool), String>,
+    },
+    PickedImportAudio(Vec<menus::ImportDraft>),
+    ImportTooManyFiles,
+    PickedImportCover(usize, Option<(Arc<Vec<u8>>, ImageSet)>),
+    ImportQuota(Option<mystify_core::cloud_import::ImportQuota>),
+    ImportProgress(String),
+    ImportBatchDone(usize, usize, Option<String>),
+    ImportDeleted(String, String, Result<(), String>),
+    ImportRefresh,
     /// The Google Cast devices on the network.
     Speakers(Vec<cast::Speaker>),
     /// Spotify runs on the Cast device with this id, or it does not.
     CastStarted(String, Result<(), cast::Problem>),
+    UpnpDevices(Vec<cast::upnp::soap::UpnpDevice>),
+    UpnpStopped(u64, Option<String>),
     PictureShared(listening::picture::Shared),
+    /// Songs played before a restart, the latest first.
+    Earlier(Vec<Track>),
+    /// The listener's playlists for the menu of a heart, what is in one of them, and the end of it.
+    SaveLists(u64, Vec<LibraryItem>),
+    SaveContents(String, save_menu::Contents),
+    SaveLoaded(u64),
     /// Songs for an extension: its run, its request, and what they are for.
     ExtensionTracks(u64, u64, Vec<Track>, extensions::TrackUse),
     /// Friend Activity feed entries (or a short error message).
     Friends(Result<Vec<mystify_core::friends::FriendActivity>, String>),
+    /// Spotify reachability changed (`true` = online, `false` = offline).
+    Connectivity(bool),
+    /// Native Spotify Jam state updates and command results.
+    JamPush(mystify_core::jam::JamUpdate),
+    JamCurrent(Result<Option<mystify_core::jam::JamSession>, String>),
+    JamStarted(Result<(mystify_core::jam::JamSession, Option<String>), (bool, String)>),
+    JamPreview(String, Result<mystify_core::jam::JamSession, String>),
+    JamJoined(Result<mystify_core::jam::JamJoinOutcome, String>),
+    JamEnded(Result<(), String>),
+    JamLeft(Result<(), String>),
+    JamKicked(String, Result<(), String>),
+    JamQueueOnly(bool, Result<(), String>),
+    JamInviteLink(Option<String>),
 }
 #[derive(Clone)]
 pub struct Jobs {
@@ -81,6 +129,8 @@ pub struct Jobs {
     pub tracks: Arc<std::sync::Mutex<HashMap<String, Track>>>,
     pub show_sort: Arc<std::sync::Mutex<HashMap<String, EpisodeSort>>>,
     pub cache: AudioCache,
+    /// Last connectivity state reported to the UI (`true` = online).
+    pub net_online: Arc<AtomicBool>,
 }
 impl Jobs {
     pub fn send(&self, event: Event) {
@@ -88,6 +138,214 @@ impl Jobs {
         if self.tx.send(event).is_ok() && !self.woken.swap(true, Ordering::AcqRel) {
             crate::tray::wake()
         }
+    }
+    /// Reports a connectivity state change to the UI, deduplicating repeated states.
+    pub fn report_connectivity(&self, online: bool) {
+        if self.net_online.swap(online, Ordering::AcqRel) != online {
+            self.send(Event::Connectivity(online));
+        }
+    }
+    /// Runs a one-shot connectivity check and reports the result.
+    pub fn check_connectivity(&self) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let online = j.api.probe_connectivity().await;
+            j.report_connectivity(online);
+        });
+    }
+    pub fn jam_refresh(&self, local_device_id: Option<String>, connection_id: Option<String>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let res = client
+                .current_session(local_device_id.as_deref(), connection_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            j.send(Event::JamCurrent(res));
+        });
+    }
+    pub fn jam_start(&self, local_device_id: String, connection_id: Option<String>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            match client
+                .start_session(&local_device_id, connection_id.as_deref())
+                .await
+            {
+                Ok(session) => {
+                    let link = client.generate_invite_link(&session).await;
+                    j.send(Event::JamStarted(Ok((session, link))));
+                }
+                Err(mystify_core::jam::JamError::PremiumRequired) => {
+                    j.send(Event::JamStarted(Err((
+                        true,
+                        "Starting a Jam requires Spotify Premium. Free accounts can still join a friend's Jam.".into(),
+                    ))));
+                }
+                Err(e) => j.send(Event::JamStarted(Err((false, e.to_string())))),
+            }
+        });
+    }
+    pub fn jam_preview(&self, input: String, connection_id: Option<String>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let token = match mystify_core::jam::resolve_jam_token(&input).await {
+                Ok(t) => t,
+                Err(e) => {
+                    j.send(Event::JamPreview(String::new(), Err(e.to_string())));
+                    return;
+                }
+            };
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let res = client
+                .session_info(&token, connection_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            j.send(Event::JamPreview(token, res));
+        });
+    }
+    pub fn jam_join(
+        &self,
+        token: String,
+        local_device_id: String,
+        mode: mystify_core::jam::JamJoinMode,
+        connection_id: Option<String>,
+    ) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let res = client
+                .join_session(&token, &local_device_id, mode, connection_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            j.send(Event::JamJoined(res));
+        });
+    }
+    pub fn jam_end(&self, session_id: String, local_device_id: Option<String>, connection_id: Option<String>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let res = client
+                .end_session(&session_id, local_device_id.as_deref(), connection_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            j.send(Event::JamEnded(res));
+        });
+    }
+    pub fn jam_leave(&self, session_id: String, local_device_id: Option<String>, connection_id: Option<String>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let res = client
+                .leave_session(&session_id, local_device_id.as_deref(), connection_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            j.send(Event::JamLeft(res));
+        });
+    }
+    pub fn jam_kick(
+        &self,
+        session_id: String,
+        member_id: String,
+        local_device_id: Option<String>,
+        connection_id: Option<String>,
+    ) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let res = client
+                .kick_member(
+                    &session_id,
+                    &member_id,
+                    local_device_id.as_deref(),
+                    connection_id.as_deref(),
+                )
+                .await
+                .map_err(|e| e.to_string());
+            j.send(Event::JamKicked(member_id, res));
+        });
+    }
+    pub fn jam_set_queue_only(&self, queue_only: bool, connection_id: Option<String>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let res = client
+                .set_queue_only_mode(queue_only, connection_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            j.send(Event::JamQueueOnly(queue_only, res));
+        });
+    }
+    pub fn jam_invite_link(&self, session: mystify_core::jam::JamSession) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let link = client.generate_invite_link(&session).await;
+            j.send(Event::JamInviteLink(link));
+        });
+    }
+    /// Watches Spotify reachability in the background and notifies the UI whenever
+    /// connectivity transitions between online and offline. Pauses completely while
+    /// the window is minimized/hidden so idle memory and wakeups stay at zero.
+    pub fn spawn_connectivity_monitor(
+        &self,
+        mut rx: tokio::sync::watch::Receiver<NetSignal>,
+    ) -> tokio::task::JoinHandle<()> {
+        let j = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                res = rx.changed() => {
+                    if res.is_err() || rx.borrow().stop {
+                        return;
+                    }
+                }
+            }
+            let mut offline_step: u32 = 0;
+            let mut last_seq = rx.borrow().probe_seq;
+            loop {
+                let sig = *rx.borrow_and_update();
+                if sig.stop {
+                    break;
+                }
+                if sig.paused {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                if sig.probe_seq != last_seq {
+                    last_seq = sig.probe_seq;
+                    offline_step = 0;
+                }
+                let online = j.api.probe_connectivity().await;
+                if rx.borrow().stop {
+                    break;
+                }
+                j.report_connectivity(online);
+                let delay = if online {
+                    offline_step = 0;
+                    Duration::from_secs(30)
+                } else {
+                    let secs = match offline_step {
+                        0 => 3,
+                        1 => 5,
+                        2 => 10,
+                        _ => 15,
+                    };
+                    offline_step = offline_step.saturating_add(1);
+                    Duration::from_secs(secs)
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    res = rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
     }
     /// Changes the display name of the signed-in listener.
     pub fn set_profile_name(&self, username: String, name: String) {
@@ -129,6 +387,68 @@ impl Jobs {
             j.send(Event::ArtistYear(uri, year));
         });
     }
+    /// Fetches cover/avatar artwork on demand for tracks, artists, and playlists
+    /// displayed in the History tab.
+    pub fn load_history_art(&self, uris: Vec<String>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let requested = uris.clone();
+            let mut tracks = Vec::new();
+            let mut artists = Vec::new();
+            let mut playlists = Vec::new();
+            for uri in uris {
+                if uri.starts_with("spotify:track:") {
+                    tracks.push(uri);
+                } else if uri.starts_with("spotify:artist:") {
+                    artists.push(uri);
+                } else if uri.starts_with("spotify:playlist:") {
+                    playlists.push(uri);
+                }
+            }
+            let mut out = Vec::new();
+            if !tracks.is_empty() {
+                let loaded = mystify_core::catalog::load_tracks(&j.api, &tracks).await;
+                if let Ok(mut cache) = j.tracks.lock() {
+                    remember_tracks(&mut cache, loaded.iter().cloned(), false);
+                }
+                for t in loaded {
+                    if !t.art.sources.is_empty() {
+                        out.push((t.uri, t.art));
+                    }
+                }
+            }
+            let pf = Pathfinder::new(j.api.clone());
+            for chunk in artists.chunks(4) {
+                let mut set = tokio::task::JoinSet::new();
+                for uri in chunk {
+                    let pf = pf.clone();
+                    let uri = uri.clone();
+                    set.spawn(async move {
+                        let art = mystify_core::catalog::load_artist_art(&pf, &uri).await;
+                        (uri, art)
+                    });
+                }
+                while let Some(Ok((uri, Some(art)))) = set.join_next().await {
+                    out.push((uri, art));
+                }
+            }
+            for chunk in playlists.chunks(4) {
+                let mut set = tokio::task::JoinSet::new();
+                for uri in chunk {
+                    let pf = pf.clone();
+                    let uri = uri.clone();
+                    set.spawn(async move {
+                        let art = mystify_core::catalog::load_playlist_art(&pf, &uri).await;
+                        (uri, art)
+                    });
+                }
+                while let Some(Ok((uri, Some(art)))) = set.join_next().await {
+                    out.push((uri, art));
+                }
+            }
+            j.send(Event::HistoryArt(requested, out));
+        });
+    }
     /// `known` asks for the page as it was the last time too, until the current one is there.
     pub fn load(&self, r: Route, id: u64, known: bool) {
         let j = self.clone();
@@ -156,6 +476,43 @@ impl Jobs {
             j.send(Event::Page(r, id, data));
         });
     }
+    /// Apply a Discover Weekly choice, then load the complete updated playlist.
+    /// Retry only the read after Spotify already acknowledged the signal.
+    pub fn playlist_signal(&self, uri: String, id: u64, identifier: String, emit: bool) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            #[cfg(feature = "lab")]
+            if let Some(result) = lab::fixture::weekly_signal(&uri, emit.then_some(identifier.as_str())).await {
+                j.send(Event::PlaylistSignal(uri, id, result.map(Arc::new).map_err(|e| discover_weekly::UpdateError {
+                    message: friendly(&e.to_string()), applied: false,
+                })));
+                return;
+            }
+            let result = async {
+                if emit {
+                    tokio::time::timeout(
+                        Duration::from_secs(40),
+                        mystify_core::playlist_signals::emit_playlist_signal(&j.api, &uri, &identifier),
+                    ).await
+                        .map_err(|_| discover_weekly::UpdateError { message: tr("Request timed out. Try again."), applied: false })?
+                        .map_err(|e| discover_weekly::UpdateError { message: friendly(&e.to_string()), applied: false })?;
+                }
+                let route = Route::item(&uri);
+                let page = tokio::time::timeout(Duration::from_secs(40), j.fetch_online(&route)).await
+                    .map_err(|_| discover_weekly::UpdateError { message: tr("Request timed out. Try again."), applied: true })?
+                    .map_err(|e| discover_weekly::UpdateError { message: friendly(&e.to_string()), applied: true })?;
+                if !matches!(&page, Page::List(list) if discover_weekly::confirms(list, &identifier)) {
+                    return Err(discover_weekly::UpdateError {
+                        message: tr("Couldn’t refresh. Showing the previous result."), applied: true,
+                    });
+                }
+                let (user, copy) = (j.user.clone(), page.clone());
+                tokio::task::spawn_blocking(move || page_cache::store(&user, &route, &copy));
+                Ok(Arc::new(page))
+            }.await;
+            j.send(Event::PlaylistSignal(uri, id, result));
+        });
+    }
     pub fn search_more(&self, r: Route, query: String, group: SearchGroup, offset: u64) {
         let j = self.clone();
         tokio::spawn(async move {
@@ -170,6 +527,15 @@ impl Jobs {
             j.send(Event::SearchMore(r, group, offset, data));
         });
     }
+    pub(crate) async fn cached_page(&self, r: &Route) -> Option<Page> {
+        let user = self.user.clone();
+        let route = r.clone();
+        tokio::task::spawn_blocking(move || page_cache::load(&user, &route))
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub(crate) async fn fetch(&self, r: &Route) -> Result<Page, SpotifyError> {
         #[cfg(feature = "lab")]
         if let Some(page) = lab::fixture::page(r).await {
@@ -185,12 +551,28 @@ impl Jobs {
         }
         match self.fetch_online(r).await {
             Ok(page) => {
+                let used_network = !matches!(
+                    r,
+                    Route::Files
+                        | Route::Search(_)
+                        | Route::Lyrics(_)
+                ) || match r {
+                    Route::Search(q) => !q.is_empty(),
+                    Route::Lyrics(u) => !local_files::is_local_uri(u),
+                    _ => false,
+                };
+                if used_network {
+                    self.report_connectivity(true);
+                }
                 let (user, r, copy) = (self.user.clone(), r.clone(), page.clone());
                 // Not awaited: the page is to be seen first.
                 tokio::task::spawn_blocking(move || page_cache::store(&user, &r, &copy));
                 Ok(page)
             }
             Err(e) => {
+                if e.is_network() {
+                    self.report_connectivity(false);
+                }
                 let offline = OfflineManifest::load_default();
                 match r {
                     Route::Item(u, _) => offline
@@ -241,20 +623,15 @@ impl Jobs {
                 _ => Page::List(load_playlist_for(&sp, api, u, user).await?),
             },
             Route::User(u) => {
-                let (profile, follow) = tokio::join!(
-                    load_user_profile(&sp, u),
-                    actions::is_following_users(api, std::slice::from_ref(u))
-                );
-                let mut profile = profile?;
-                if let Ok(f) = follow {
-                    if let Some((_, on)) = f.first() {
-                        profile.is_following = *on;
+                let mut profile = load_user_profile(&sp, u).await?;
+                if !profile.is_current_user {
+                    if let Ok(f) = actions::is_following_users(api, std::slice::from_ref(u)).await {
+                        if let Some((_, on)) = f.first() {
+                            profile.is_following = *on;
+                        }
                     }
-                }
-                if profile.is_current_user {
-                    if let Ok(top) = load_user_top_artists(&pf, 10).await {
-                        profile.top_artists = top;
-                    }
+                } else if let Ok(top) = load_user_top_artists(&pf, 10).await {
+                    profile.top_artists = top;
                 }
                 Page::User(profile)
             }
@@ -286,8 +663,11 @@ impl Jobs {
                     }
                 }
             }
-            Route::Lyrics(u) => Page::Lyrics(lyrics::load_lyrics(api, u).await?),
-            Route::Cards(_) | Route::Listening | Route::Discover | Route::Extensions(_) => {
+            Route::Lyrics(u) => {
+                let hint = self.tracks.lock().ok().and_then(|m| m.get(u).cloned());
+                Page::Lyrics(lyrics::load_lyrics_with_track(api, u, hint.as_ref()).await?)
+            }
+            Route::Cards(_) | Route::Listening | Route::Discover | Route::Extensions(_) | Route::CustomPage(_) | Route::LikedBy(_) => {
                 return Err(SpotifyError::Status {
                     status: 200,
                     body: "local page".into(),
@@ -295,13 +675,28 @@ impl Jobs {
             }
         })
     }
-    /// `full` keeps up to 1280 pixels instead of [`COVER_PX`].
-    pub fn image(&self, url: String, avatar: bool, full: bool) {
-        fn local_cover_bytes(url: &str) -> Option<Vec<u8>> {
+
+    fn is_local_art(url: &str) -> bool {
+        url.starts_with(local_files::LOCAL_ART_PREFIX)
+            || url.starts_with("mystify-import-art:")
+            || url.starts_with("mystify-cover:")
+            || url.starts_with("mystify-ext-asset:")
+            || url.starts_with(themes::PICTURE)
+    }
+
+    fn disk_art(url: &str) -> Option<Vec<u8>> {
+        if Self::is_local_art(url) {
             use std::path::Component;
             if let Some(uri) = url.strip_prefix(local_files::LOCAL_ART_PREFIX) {
                 let path = local_files::path_for_uri(uri)?;
                 return local_files::cover_art_for_path(&path);
+            }
+            if let Some(raw) = url.strip_prefix("mystify-import-art:") {
+                let path = std::path::Path::new(raw);
+                if local_files::is_audio_file(path) {
+                    return local_files::cover_art_for_path(path);
+                }
+                return std::fs::read(path).ok().filter(|b| !b.is_empty());
             }
             let (raw, root) = if let Some(raw) = url.strip_prefix("mystify-cover:") {
                 (raw, mystify_core::user_data::data_dir().join("covers"))
@@ -324,16 +719,93 @@ impl Jobs {
                 return None;
             }
             std::fs::read(&path).ok()
+        } else {
+            cover_cache::load(url)
         }
+    }
+
+    /// Validate the source but keep its original bytes, independent of display quality and zoom.
+    async fn original_artwork(api: &ApiClient, art: &ImageSet, offline: bool) -> Option<(Vec<u8>, &'static str)> {
+        fn checked(bytes: Vec<u8>) -> Option<(Vec<u8>, &'static str)> {
+            let format = image::guess_format(&bytes).ok()?;
+            let ext = match format {
+                image::ImageFormat::Jpeg => "jpg",
+                image::ImageFormat::Png => "png",
+                image::ImageFormat::WebP => "webp",
+                _ => return None,
+            };
+            image::load_from_memory_with_format(&bytes, format).ok()?;
+            Some((bytes, ext))
+        }
+
+        let listed = art.pick(u32::MAX);
+        let best = art.best_url().filter(|u| Some(u) != listed.as_ref());
+        for url in best.into_iter().chain(listed) {
+            let key = url.clone();
+            let cached = tokio::task::spawn_blocking(move || checked(Self::disk_art(&key)?)).await;
+            if let Ok(Some(image)) = cached {
+                return Some(image);
+            }
+            if offline || !(url.starts_with("https://") || url.starts_with("http://")) {
+                continue;
+            }
+            let request = api.get_public_bytes_limited(&url, &[], 16 * 1024 * 1024);
+            let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(14), request).await else { continue };
+            if let Ok(Some(image)) = tokio::task::spawn_blocking(move || checked(bytes)).await {
+                return Some(image);
+            }
+        }
+        None
+    }
+
+    pub fn download_artwork(&self, art: &ImageSet, folder: PathBuf, name: String, offline: bool) {
+        let art = art.clone();
         let j = self.clone();
-        let flat = css::spotify();
+        tokio::spawn(async move {
+            let Some((bytes, ext)) = Self::original_artwork(&j.api, &art, offline).await else {
+                j.send(Event::ArtworkDownloaded(Err(tr("Couldn't save the download."))));
+                return;
+            };
+            let saved = tokio::task::spawn_blocking(move || save_artwork(&folder, &name, ext, &bytes)).await;
+            let result = match saved {
+                Ok(Ok(file)) => Ok(file),
+                _ => Err(tr("Couldn’t save the picture. Check disk space and permissions.")),
+            };
+            j.send(Event::ArtworkDownloaded(result));
+        });
+    }
+
+    /// The file of a cover, for the cards outside the window.
+    #[cfg(target_os = "macos")]
+    pub async fn cover_file(&self, url: String) -> Option<Vec<u8>> {
+        let key = url.clone();
+        if let Some(bytes) = tokio::task::spawn_blocking(move || Self::disk_art(&key)).await.ok()? {
+            return Some(bytes);
+        }
+        #[cfg(feature = "lab")]
+        if let Some(bytes) = lab::fixture::image(&url) {
+            return Some(bytes);
+        }
+        if !url.starts_with("https://") {
+            return None;
+        }
+        let _slot = self.limit.acquire().await.ok()?;
+        let bytes = tokio::time::timeout(Duration::from_secs(14), self.api.get_public_bytes(&url, &[("User-Agent", "Spotify/1.3.14.3042")])).await.ok()?.ok()?;
+        let _ = tokio::task::spawn_blocking({
+            let bytes = bytes.clone();
+            move || cover_cache::store(&url, &bytes)
+        })
+        .await;
+        Some(bytes)
+    }
+
+    /// `full` keeps up to 1920 pixels instead of [`COVER_PX`].
+    pub fn image(&self, url: String, avatar: bool, full: bool) {
+        let j = self.clone();
+        let flat = css::spotify() && !css::backdrop();
         tokio::spawn(async move {
             let decode = move |data: Vec<u8>, store_url: Option<&str>| {
-                if let Some(store_url) = store_url {
-                    cover_cache::store(store_url, &data);
-                }
                 let img = image::load_from_memory(&data).ok()?;
-                drop(data);
                 let (avg, backdrop) = if flat {
                     let avg = img.thumbnail_exact(1, 1).to_rgb8().get_pixel(0, 0).0;
                     (avg, vec![0; 4])
@@ -350,8 +822,19 @@ impl Jobs {
                     }
                     (avg, backdrop)
                 };
+                if let Some(store_url) = store_url {
+                    cover_cache::store(store_url, &data);
+                }
+                drop(data);
                 // Full-size previews and custom wallpapers stay crisp up to 1920 px.
-                let most = if full { 1920 } else { COVER_PX };
+                // Avatars are drawn at 30-42 pt, so 256 px is already ~6x supersampled.
+                let most = if full {
+                    1920
+                } else if avatar {
+                    256
+                } else {
+                    COVER_PX
+                };
                 let img = if img.width().max(img.height()) > most {
                     img.resize(most, most, image::imageops::FilterType::Triangle)
                 } else {
@@ -365,10 +848,29 @@ impl Jobs {
                     backdrop,
                 ))
             };
+            if Self::is_local_art(&url) {
+                static LOCAL_ART_LIMIT: std::sync::OnceLock<tokio::sync::Semaphore> =
+                    std::sync::OnceLock::new();
+                let limit = LOCAL_ART_LIMIT.get_or_init(|| tokio::sync::Semaphore::new(4));
+                let Ok(_permit) = limit.acquire().await else {
+                    return;
+                };
+                let disk_url = url.clone();
+                let local_result = tokio::task::spawn_blocking(move || {
+                    let bytes = Self::disk_art(&disk_url)?;
+                    decode(bytes, None)
+                })
+                .await
+                .ok()
+                .flatten();
+                // Missing local covers must never fall through to HTTP or keep retrying.
+                j.send(Event::Art(url, local_result.ok_or(true), true));
+                return;
+            }
             let disk_url = url.clone();
             // Load and decode a cached cover in a single blocking job to avoid an extra thread hop.
             let cached_result = tokio::task::spawn_blocking(move || {
-                let bytes = local_cover_bytes(&disk_url).or_else(|| cover_cache::load(&disk_url))?;
+                let bytes = cover_cache::load(&disk_url)?;
                 Some(decode(bytes, None))
             })
             .await
@@ -428,6 +930,25 @@ impl Jobs {
             }
         });
     }
+    pub fn tags(&self, uris: Vec<String>) {
+        let j = self.clone();
+        let sp = SpClient::new(self.api.clone());
+        tokio::spawn(async move {
+            #[cfg(feature = "lab")]
+            if lab::fixture::active() {
+                return j.send(Event::Tags(Some(lab::fixture::tags(&uris)), true));
+            }
+            let mut batches = uris.chunks(mystify_core::tags::TAG_BATCH).peekable();
+            while let Some(batch) = batches.next() {
+                let tags = sp.tags(batch).await.ok();
+                let last = tags.is_none() || batches.peek().is_none();
+                j.send(Event::Tags(tags, last));
+                if last {
+                    break;
+                }
+            }
+        });
+    }
     pub fn grid(&self, uri: String, tx: mpsc::Sender<mixer::Loaded>) {
         let sp = SpClient::new(self.api.clone());
         tokio::spawn(async move {
@@ -470,10 +991,179 @@ impl Jobs {
         let j = self.clone();
         tokio::task::spawn_blocking(move || j.send(Event::PickedTheme(native::pick_theme())));
     }
+    pub fn pick_import_audio(&self) {
+        let j = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let paths: Vec<PathBuf> = native::pick_audio_files()
+                .into_iter()
+                .map(PathBuf::from)
+                .filter(|p| local_files::is_audio_file(p))
+                .collect();
+            if paths.len() > crate::session::MAX_IMPORT_BATCH {
+                j.send(Event::ImportTooManyFiles);
+                return;
+            }
+            let drafts: Vec<menus::ImportDraft> = paths
+                .into_iter()
+                .map(|path| {
+                    let meta = mystify_core::cloud_import::probe_import_metadata(&path);
+                    let cover_bytes = local_files::cover_art_for_path(&path).map(Arc::new);
+                    let cover_art = if cover_bytes.is_some() {
+                        ImageSet {
+                            sources: vec![mystify_core::catalog::ImageSource {
+                                url: format!("mystify-import-art:{}", path.display()),
+                                width: None,
+                                height: None,
+                            }],
+                        }
+                    } else {
+                        ImageSet::default()
+                    };
+                    menus::ImportDraft {
+                        path,
+                        title: meta.title,
+                        artist: meta.artist,
+                        album: meta.album,
+                        description: meta.description.unwrap_or_default(),
+                        duration_ms: meta.duration_ms,
+                        is_explicit: meta.is_explicit,
+                        cover_bytes,
+                        cover_art,
+                    }
+                })
+                .collect();
+            j.send(Event::PickedImportAudio(drafts));
+        });
+    }
+    pub fn pick_import_cover(&self, idx: usize) {
+        let j = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let picked = native::pick_image().and_then(|p| {
+                let path = PathBuf::from(&p);
+                let bytes = std::fs::read(&path).ok()?;
+                if bytes.is_empty() {
+                    return None;
+                }
+                let art = ImageSet {
+                    sources: vec![mystify_core::catalog::ImageSource {
+                        url: format!("mystify-import-art:{p}"),
+                        width: None,
+                        height: None,
+                    }],
+                };
+                Some((Arc::new(bytes), art))
+            });
+            j.send(Event::PickedImportCover(idx, picked));
+        });
+    }
+    pub fn fetch_import_quota(&self) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let q = mystify_core::cloud_import::fetch_quota(&j.api).await.ok();
+            j.send(Event::ImportQuota(q));
+        });
+    }
+    pub fn import_local_batch(&self, items: Vec<menus::ImportDraft>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let total = items.len();
+            let mut succeeded = 0usize;
+            let mut last_err: Option<String> = None;
+            for (i, item) in items.into_iter().enumerate() {
+                let title = if item.title.trim().is_empty() {
+                    item.path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Untitled")
+                        .to_string()
+                } else {
+                    item.title.trim().to_string()
+                };
+                let prefix = if total > 1 {
+                    format!("({}/{}) {title}", i + 1, total)
+                } else {
+                    title.clone()
+                };
+                let meta = mystify_core::cloud_import::ImportMetadata {
+                    title,
+                    artist: item.artist.trim().to_string(),
+                    album: item.album.trim().to_string(),
+                    duration_ms: item.duration_ms,
+                    is_explicit: item.is_explicit,
+                    description: (!item.description.trim().is_empty())
+                        .then(|| item.description.trim().to_string()),
+                };
+                let j_prog = j.clone();
+                let j_pub = j.clone();
+                let cover_bytes = item
+                    .cover_bytes
+                    .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()));
+                let res = mystify_core::cloud_import::import_local_file(
+                    &j.api,
+                    &item.path,
+                    &meta,
+                    cover_bytes,
+                    move |stage| {
+                        j_prog.send(Event::ImportProgress(format!("{prefix}: {stage}")));
+                    },
+                    move || {
+                        j_pub.send(Event::ImportRefresh);
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string());
+                match res {
+                    Ok(_) => succeeded += 1,
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            j.send(Event::ImportBatchDone(succeeded, total, last_err));
+            if succeeded > 0 {
+                let q = mystify_core::cloud_import::fetch_quota(&j.api).await.ok();
+                j.send(Event::ImportQuota(q));
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                j.send(Event::ImportRefresh);
+            }
+        });
+    }
+    pub fn delete_imported_audio(&self, episode_uri: String, title: String) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let res = mystify_core::cloud_import::delete_imported_episode(&j.api, &episode_uri)
+                .await
+                .map_err(|e| e.to_string());
+            let ok = res.is_ok();
+            j.send(Event::ImportDeleted(episode_uri, title, res));
+            if ok {
+                let q = mystify_core::cloud_import::fetch_quota(&j.api).await.ok();
+                j.send(Event::ImportQuota(q));
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                j.send(Event::ImportRefresh);
+            }
+        });
+    }
     /// Looks for Google Cast devices until `stop`.
     pub fn find_speakers(&self, stop: Arc<AtomicBool>, before: Vec<cast::Speaker>) {
         let j = self.clone();
         std::thread::spawn(move || cast::search(&stop, before, |found| j.send(Event::Speakers(found))));
+    }
+    pub fn find_upnp_devices(&self, stop: Arc<AtomicBool>, before: Vec<cast::upnp::soap::UpnpDevice>) {
+        let j = self.clone();
+        std::thread::spawn(move || cast::upnp::discovery::search(&stop, before, |found| j.send(Event::UpnpDevices(found))));
+    }
+    pub fn start_upnp_session(
+        &self,
+        session_id: u64,
+        device: cast::upnp::soap::UpnpDevice,
+        rx: tokio::sync::mpsc::UnboundedReceiver<upnp_cast::UpnpCmd>,
+        updates: mpsc::Sender<upnp_cast::UpnpSnapshot>,
+    ) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let result = upnp_cast::run_upnp_worker(&j, &device, rx, updates).await;
+            let error = result.err().map(|e| format!("{}: {e}", device.name));
+            j.send(Event::UpnpStopped(session_id, error));
+        });
     }
     pub fn start_cast(&self, speaker: cast::Speaker) {
         let j = self.clone();
@@ -501,8 +1191,7 @@ impl Jobs {
             j.send(Event::ExportDone(id, result));
         });
     }
-    pub fn apply_cache_limit(&self, limit_bytes: u64) {
-        let cover_budget = (limit_bytes / 8).min(cover_cache::DEFAULT_DISK_BUDGET);
+    pub fn apply_cache_limits(&self, limit_bytes: u64, cover_budget: u64) {
         let page_budget = (limit_bytes / 32).min(page_cache::DEFAULT_BUDGET);
         cover_cache::set_budget(cover_budget);
         page_cache::set_budget(page_budget);
@@ -512,28 +1201,41 @@ impl Jobs {
             cover_cache::prune_now();
             page_cache::prune_now();
             j.cache.prune();
-            let bytes = measure_cache_bytes(&j.cache);
-            j.send(Event::Cache(Some(bytes)));
+            let bd = measure_cache_breakdown(&j.cache, &j.user);
+            j.send(Event::CacheBreakdown(bd));
         });
     }
     pub fn cache(&self, clear: bool) {
         let j = self.clone();
         tokio::task::spawn_blocking(move || {
             if clear {
-                if let Ok(read) = std::fs::read_dir(j.cache.dir()) {
-                    for entry in read.flatten() {
-                        let p = entry.path();
-                        let ext = p.extension().and_then(|x| x.to_str());
-                        if matches!(ext, Some("ogg" | "fmt" | "tmp")) {
-                            let _ = std::fs::remove_file(&p);
-                        }
-                    }
-                }
+                clear_audio_cache_dir(&j.cache);
                 let _ = cover_cache::clear();
                 page_cache::clear();
             }
-            let bytes = measure_cache_bytes(&j.cache);
-            j.send(Event::Cache(Some(bytes)));
+            let bd = measure_cache_breakdown(&j.cache, &j.user);
+            j.send(Event::CacheBreakdown(bd));
+        });
+    }
+    pub fn clear_audio_cache(&self) {
+        let j = self.clone();
+        tokio::task::spawn_blocking(move || {
+            clear_audio_cache_dir(&j.cache);
+            j.send(Event::CacheBreakdown(measure_cache_breakdown(&j.cache, &j.user)));
+        });
+    }
+    pub fn clear_cover_cache(&self) {
+        let j = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = cover_cache::clear();
+            j.send(Event::CacheBreakdown(measure_cache_breakdown(&j.cache, &j.user)));
+        });
+    }
+    pub fn clear_page_cache(&self) {
+        let j = self.clone();
+        tokio::task::spawn_blocking(move || {
+            page_cache::clear();
+            j.send(Event::CacheBreakdown(measure_cache_breakdown(&j.cache, &j.user)));
         });
     }
     pub fn history(&self) {
@@ -561,10 +1263,33 @@ impl Jobs {
             let _ = save_recent_searches(&pf, &[uri]).await;
         });
     }
-    pub fn radio(&self, label: String, context: String, seed: String, request: u64) {
+    pub fn radio(
+        &self,
+        label: String,
+        context: String,
+        seed: String,
+        selected: Option<Track>,
+        request: u64,
+    ) {
         let j = self.clone();
         tokio::spawn(async move {
-            let result = j.similar(&context, seed).await.map_err(|_| tr("Couldn't start radio. Try again."));
+            let result = async {
+                let mut tracks = j.similar(&context, seed.clone()).await?;
+                if context.starts_with("spotify:track:") {
+                    let seed_uri = if seed.is_empty() {
+                        context.as_str()
+                    } else {
+                        seed.as_str()
+                    };
+                    if !radio_seed_first(&mut tracks, seed_uri, selected) {
+                        let fetched = j.tracks_of(&[seed_uri.to_owned()]).await.into_iter().next();
+                        radio_seed_first(&mut tracks, seed_uri, fetched);
+                    }
+                }
+                Ok::<_, SpotifyError>(tracks)
+            }
+            .await
+            .map_err(|_| tr("Couldn't start radio. Try again."));
             j.send(Event::Radio(label, context, request, result));
         });
     }
@@ -601,6 +1326,13 @@ impl Jobs {
         }
         load_autoplay(&sp, &self.api, context, &seed).await
     }
+    pub fn playlist_recommendations(&self, playlist_uri: String, seed: String, seq: u64) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let result = j.similar(&playlist_uri, seed).await.map_err(|_| ());
+            j.send(Event::PlaylistRecommendations(playlist_uri, seq, result));
+        });
+    }
     pub fn library_folder(&self, folder: String, request: u64) {
         let j = self.clone();
         tokio::spawn(async move {
@@ -636,6 +1368,94 @@ impl Jobs {
             .and_then(|x| x.map_err(|_| tr("Couldn't load credits.")));
             j.send(Event::Credits(uri, result));
         });
+    }
+    /// What Previous goes back to after a restart: `here` and what the account played elsewhere.
+    pub fn earlier(&self, here: Vec<RecentItem>) {
+        const SONGS: usize = 20;
+        let j = self.clone();
+        tokio::spawn(async move {
+            let page = j.fetch(&Route::Recents(0)).await;
+            let account = match &page {
+                Ok(Page::Recent(r)) => r.items.as_slice(),
+                _ => &[],
+            };
+            let mut uris: Vec<String> = sidebar::merge_played(&here, account).into_iter().map(|i| i.uri).collect();
+            uris.retain(|u| u.starts_with("spotify:track:"));
+            uris.truncate(SONGS);
+            let mut found = j.tracks_of(&uris).await;
+            found.sort_by_key(|t| uris.iter().position(|u| *u == t.uri));
+            // Without a connection the songs played here have to do.
+            if !found.is_empty() {
+                j.send(Event::Earlier(found))
+            }
+        });
+    }
+    /// Finds out what is in the listener's playlists in `library`, also in those of its folders.
+    /// No menu waits for `request` 0; background scans run gently and back off on HTTP 429.
+    pub fn saved_in(&self, request: u64, library: Vec<LibraryItem>) {
+        let background = request == 0;
+        let at_once = if background { 2 } else { 6 };
+        let j = self.clone();
+        tokio::spawn(async move {
+            let pf = Pathfinder::new(j.api.clone());
+            let user = (!j.user.is_empty()).then_some(j.user.as_str());
+            let mut lists: Vec<LibraryItem> = Vec::new();
+            let mut todo = library;
+            let mut folders = 0;
+            while let Some(item) = todo.pop() {
+                if save_menu::own_playlist(&item) {
+                    if !lists.iter().any(|l| l.uri == item.uri) {
+                        lists.push(item);
+                    }
+                } else if item.kind == LibraryKind::Folder && folders < 50 {
+                    folders += 1;
+                    if let Ok(folder) = load_library_folder(&pf, user, Some(&item.uri)).await {
+                        todo.extend(folder.items);
+                    }
+                }
+            }
+            let uris: Vec<String> = lists.iter().map(|l| l.uri.clone()).collect();
+            j.send(Event::SaveLists(request, lists));
+            let rate_limited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut running = tokio::task::JoinSet::new();
+            for uri in uris {
+                if background && rate_limited.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                if running.len() >= at_once {
+                    running.join_next().await;
+                }
+                if background {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                let j = j.clone();
+                let limited = rate_limited.clone();
+                running.spawn(async move {
+                    if background && limited.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    match tokio::time::timeout(Duration::from_secs(10), j.contents(&uri)).await {
+                        Ok(Ok(Some(contents))) => j.send(Event::SaveContents(uri, contents)),
+                        Ok(Err(SpotifyError::Status { status: 429, .. })) => {
+                            limited.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                });
+            }
+            while running.join_next().await.is_some() {}
+            j.send(Event::SaveLoaded(request));
+        });
+    }
+    /// The addresses in a playlist, which is one small request however long it is.
+    async fn contents(&self, uri: &str) -> Result<Option<save_menu::Contents>, SpotifyError> {
+        #[cfg(feature = "lab")]
+        if lab::fixture::active() {
+            let Ok(Page::List(l)) = self.fetch(&Route::item(uri)).await else { return Ok(None) };
+            return Ok(Some(save_menu::Contents { uris: l.tracks.iter().map(|t| t.uri.clone()).collect(), total: l.total_tracks, complete: true, updated: 0 }));
+        }
+        let v = SpClient::new(self.api.clone()).playlist_v2_json(uri).await?;
+        Ok(playlist_contents(&v))
     }
     pub fn connect_tracks(&self, uris: Vec<String>) {
         let j = self.clone();
@@ -679,17 +1499,74 @@ impl Jobs {
             }
         }
         if let Ok(mut cache) = self.tracks.lock() {
-            for track in &out {
-                cache.insert(track.uri.clone(), track.clone());
-            }
+            remember_tracks(&mut cache, out.iter().cloned(), true);
         }
         out
+    }
+    pub fn load_artist_discography(&self, artist_uri: String, release_uris: Vec<String>) {
+        if artist_uri.is_empty() || release_uris.is_empty() {
+            return;
+        }
+        let j = self.clone();
+        tokio::spawn(async move {
+            let pf = Pathfinder::new(j.api.clone());
+            let mut set = tokio::task::JoinSet::new();
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
+            for (ord, uri) in release_uris.into_iter().take(12).enumerate() {
+                let pf = pf.clone();
+                let sem = sem.clone();
+                set.spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok()?;
+                    let album = load_album(&pf, &uri).await.ok()?;
+                    Some((ord, album.tracks))
+                });
+            }
+            let mut batches = Vec::new();
+            while let Some(res) = set.join_next().await {
+                if let Ok(Some(pair)) = res {
+                    batches.push(pair);
+                }
+            }
+            batches.sort_by_key(|(ord, _)| *ord);
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for (_, tracks) in batches {
+                for t in tracks {
+                    if !t.uri.is_empty() && t.is_playable() && seen.insert(t.uri.clone()) {
+                        out.push(t);
+                    }
+                }
+            }
+            if !out.is_empty() {
+                j.send(Event::ArtistDiscography(artist_uri, out));
+            }
+        });
     }
     pub fn canvas_meta(&self, u: String, token: u64) -> tokio::task::JoinHandle<()> {
         let j = self.clone();
         tokio::spawn(async move {
             let pf = Pathfinder::new(j.api.clone());
-            let result = canvas::load_canvas(&pf, &u).await.map_err(|_| ());
+            let result = match canvas::load_canvas_with_fallback(&pf, &j.api, &u).await {
+                Ok(Some(info)) => {
+                    crate::crash::record(
+                        "canvas",
+                        format!(
+                            "meta ok uri={u} kind={} has_url={}",
+                            if info.kind.is_empty() { "unknown" } else { &info.kind },
+                            info.url.is_some()
+                        ),
+                    );
+                    Ok(Some(info))
+                }
+                Ok(None) => {
+                    crate::crash::record("canvas", format!("meta none uri={u}"));
+                    Ok(None)
+                }
+                Err(err) => {
+                    crate::crash::record_error("canvas", format!("meta failed uri={u}: {err}"));
+                    Err(())
+                }
+            };
             j.send(Event::Canvas(u, token, result));
         })
     }
@@ -701,19 +1578,112 @@ impl Jobs {
     ) -> tokio::task::JoinHandle<()> {
         let j = self.clone();
         tokio::spawn(async move {
-            let frames = async {
-                let bytes = canvas::download_canvas(&j.api, &info).await.ok()?;
-                if bytes.len() > 24 * 1024 * 1024 {
-                    return None;
+            let kind = if info.kind.is_empty() {
+                "unknown".to_string()
+            } else {
+                info.kind.clone()
+            };
+            let frames = match canvas::download_canvas(&j.api, &info).await {
+                Ok(bytes) if bytes.len() > 24 * 1024 * 1024 => {
+                    crate::crash::record_error(
+                        "canvas",
+                        format!("download too large uri={u} bytes={}", bytes.len()),
+                    );
+                    Vec::new()
                 }
-                tokio::task::spawn_blocking(move || decode_canvas(bytes))
-                    .await
-                    .ok()?
-            }
-            .await
-            .unwrap_or_default();
-            j.send(Event::Movie(u, token, frames));
+                Ok(bytes) => {
+                    let byte_len = bytes.len();
+                    match tokio::task::spawn_blocking(move || decode_canvas(bytes)).await {
+                        Ok(Some(frames)) if !frames.is_empty() => {
+                            crate::crash::record(
+                                "canvas",
+                                format!(
+                                    "decoded uri={u} kind={kind} bytes={byte_len} frames={}",
+                                    frames.len()
+                                ),
+                            );
+                            frames
+                        }
+                        Ok(_) => {
+                            crate::crash::record_error(
+                                "canvas",
+                                format!("decode failed uri={u} kind={kind} bytes={byte_len}"),
+                            );
+                            Vec::new()
+                        }
+                        Err(err) => {
+                            crate::crash::record_error(
+                                "canvas",
+                                format!("decode task panicked uri={u}: {err}"),
+                            );
+                            Vec::new()
+                        }
+                    }
+                }
+                Err(err) => {
+                    crate::crash::record_error("canvas", format!("download failed uri={u}: {err}"));
+                    Vec::new()
+                }
+            };
+            j.send(Event::Movie(u, token, (VW, VH), frames));
         })
+    }
+    pub fn ext_cover_video(
+        &self,
+        uri: String,
+        url: String,
+        token: u64,
+    ) -> tokio::task::JoinHandle<()> {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let frames = tokio::task::spawn_blocking(move || {
+                let bytes = extensions::fetch_remote_bytes(&url, 16 * 1024 * 1024).ok()?;
+                native::decode_canvas_sized(bytes, 384, 384)
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+            j.send(Event::Movie(uri, token, (384, 384), frames));
+        })
+    }
+    pub fn install_from_url(&self, url: String, is_theme: bool, update_file: Option<String>) {
+        let j = self.clone();
+        let update_for_task = update_file.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let text = extensions::fetch_remote_text(&url, 256 * 1024)?;
+                if is_theme {
+                    let parsed = themes::files::Theme::parse("", text.clone());
+                    if parsed.colors == css::CustomTheme::default()
+                        && parsed.script.is_none()
+                        && parsed.font.is_none()
+                        && parsed.wallpaper.is_none()
+                        && parsed.schemes.is_empty()
+                    {
+                        return Err("That file does not look like a Mystify theme.".into());
+                    }
+                    extensions::write_downloaded_file(
+                        &url,
+                        ".css",
+                        &text,
+                        &themes::files::folder(),
+                        update_for_task.as_deref(),
+                    )
+                } else {
+                    extensions::write_downloaded_file(
+                        &url,
+                        ".js",
+                        &text,
+                        &extensions::folder(),
+                        update_for_task.as_deref(),
+                    )
+                }
+            })
+            .await
+            .unwrap_or_else(|_| Err("Install task failed.".into()));
+            j.send(Event::UrlInstalled { is_theme, update_file, result });
+        });
     }
     pub fn download_playlist(
         &self,
@@ -732,6 +1702,21 @@ impl Jobs {
             j.send(Event::DownloadDone(uri, result));
         });
     }
+}
+
+/// Keep the selected song even if radio omits it or a metadata request would fail.
+/// Returns whether the seed is present, so the caller only fetches it when needed.
+fn radio_seed_first(tracks: &mut Vec<Track>, seed_uri: &str, selected: Option<Track>) -> bool {
+    let first = selected
+        .filter(|t| t.uri == seed_uri && t.is_playable())
+        .or_else(|| {
+            let pos = tracks.iter().position(|t| t.uri == seed_uri)?;
+            Some(tracks.remove(pos))
+        });
+    let Some(first) = first else { return false };
+    tracks.retain(|t| t.uri != seed_uri);
+    tracks.insert(0, first);
+    true
 }
 
 async fn wait_or_cancel<F: std::future::Future>(
@@ -886,6 +1871,51 @@ async fn export_tracks_job(
     }
 }
 
+fn save_artwork(folder: &std::path::Path, name: &str, ext: &str, bytes: &[u8]) -> std::io::Result<String> {
+    use std::io::{ErrorKind, Write};
+    std::fs::create_dir_all(folder)?;
+    let mut number = 1;
+    loop {
+        let filename = if number == 1 { format!("{name}.{ext}") } else { format!("{name} ({number}).{ext}") };
+        let path = folder.join(&filename);
+        match std::fs::File::create_new(&path) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => number += 1,
+            Err(e) => return Err(e),
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                    return Err(e);
+                }
+                return Ok(filename);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn artwork_download_preserves_the_largest_local_file_and_existing_downloads() {
+    let dir = std::env::temp_dir().join(format!("mystify-art-{}", uuid::Uuid::new_v4()));
+    let data = include_bytes!("../../../assets/icon-64.png");
+    let source = |name: &str, width| ImageSource {
+        url: format!("mystify-import-art:{}", dir.join(name).display()), width: Some(width), height: None,
+    };
+    let art = ImageSet { sources: vec![source("source.jpg", 64), source("thumb.jpg", 16)] };
+    let api = ApiClient::new("");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("source.jpg"), data).unwrap();
+    std::fs::write(dir.join("cover.png"), b"existing").unwrap();
+    let (bytes, ext) = Jobs::original_artwork(&api, &art, true).await.unwrap();
+    assert!(save_artwork(&dir.join("cover.png"), "cover", ext, &bytes).is_err());
+    let name = save_artwork(&dir, "cover", ext, &bytes).unwrap();
+    assert_eq!(name, "cover (2).png");
+    assert_eq!(std::fs::read(dir.join(name)).unwrap(), data);
+    assert_eq!(std::fs::read(dir.join("cover.png")).unwrap(), b"existing");
+    std::fs::write(dir.join("source.jpg"), &data[..16]).unwrap();
+    assert!(Jobs::original_artwork(&api, &art, true).await.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 async fn export_track(
     sp: &SpClient,
     cache: &AudioCache,
@@ -913,10 +1943,12 @@ async fn export_track(
         Some(v) => v,
         None => sp.fetch_decrypted_ogg(&resolved).await?,
     };
-    let path = mystify_core::downloads::export_file_path(dir, track, format);
-    let ext = mystify_core::downloads::audio_extension(format);
+    let (export_format, export_bytes) =
+        mystify_core::downloads::prepare_export_audio(format, &data)?;
+    let path = mystify_core::downloads::export_file_path(dir, track, export_format);
+    let ext = mystify_core::downloads::audio_extension(export_format);
     let tmp = path.with_extension(format!("{ext}.part"));
-    std::fs::write(&tmp, &data)?;
+    std::fs::write(&tmp, export_bytes)?;
     if let Err(e) = std::fs::rename(&tmp, &path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
@@ -967,21 +1999,86 @@ fn download_error(e: &SpotifyError) -> String {
     }
 }
 
-fn measure_cache_bytes(cache: &AudioCache) -> u64 {
-    let mut bytes = 0u64;
+const MAX_TRACK_CACHE: usize = 4_000;
+const TRACK_CACHE_KEEP: usize = 3_000;
+
+fn remember_tracks(
+    cache: &mut HashMap<String, Track>,
+    tracks: impl IntoIterator<Item = Track>,
+    overwrite: bool,
+) {
+    for t in tracks {
+        if t.uri.is_empty() {
+            continue;
+        }
+        if overwrite {
+            cache.insert(t.uri.clone(), t);
+        } else {
+            cache.entry(t.uri.clone()).or_insert(t);
+        }
+    }
+    if cache.len() > MAX_TRACK_CACHE {
+        let drop_n = cache.len().saturating_sub(TRACK_CACHE_KEEP);
+        let keys: Vec<String> = cache.keys().take(drop_n).cloned().collect();
+        for key in keys {
+            cache.remove(&key);
+        }
+        cache.shrink_to_fit();
+    }
+}
+
+fn clear_audio_cache_dir(cache: &AudioCache) {
+    if let Ok(read) = std::fs::read_dir(cache.dir()) {
+        for entry in read.flatten() {
+            let p = entry.path();
+            let ext = p.extension().and_then(|x| x.to_str());
+            if matches!(ext, Some("ogg" | "fmt" | "tmp")) {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+fn dir_bytes(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(read) = std::fs::read_dir(path) else { return 0 };
+    for entry in read.flatten() {
+        let p = entry.path();
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_file() {
+                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            } else if ft.is_dir() {
+                total = total.saturating_add(dir_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
+fn measure_cache_breakdown(cache: &AudioCache, user: &str) -> CacheBreakdown {
+    let mut audio = 0u64;
     if let Ok(read) = std::fs::read_dir(cache.dir()) {
         for entry in read.flatten() {
             let p = entry.path();
             if entry.file_type().is_ok_and(|t| t.is_file())
                 && p.extension().and_then(|x| x.to_str()) == Some("ogg")
             {
-                bytes = bytes.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+                audio = audio.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
             }
         }
     }
-    bytes
-        .saturating_add(cover_cache::bytes().unwrap_or(0))
-        .saturating_add(page_cache::bytes())
+    let covers = cover_cache::bytes().unwrap_or(0);
+    let pages = page_cache::bytes();
+    let downloads = dir_bytes(&cache.pinned_dir());
+    let history = if user.trim().is_empty() {
+        0
+    } else {
+        let path = mystify_core::user_data::data_dir()
+            .join("listening")
+            .join(format!("{}.jsonl", listening::account_key(user)));
+        std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+    };
+    CacheBreakdown { audio, downloads, covers, pages, history }
 }
 
 // Only short public Canvas clips. No audio, network protocols or persistent files.
@@ -989,3 +2086,149 @@ fn measure_cache_bytes(cache: &AudioCache) -> u64 {
 pub const VW: u32 = 288;
 pub const VH: u32 = 512;
 pub const FPS: f64 = 20.;
+
+fn playlist_contents(v: &serde_json::Value) -> Option<save_menu::Contents> {
+    let number = |v: &serde_json::Value| v.as_u64().or_else(|| v.as_str()?.parse().ok());
+    let total = v.get("length").and_then(number)?;
+    let items = v.pointer("/contents/items").and_then(|i| i.as_array()).map_or(&[][..], |i| i);
+    Some(save_menu::Contents {
+        uris: items.iter().filter_map(|i| i.get("uri")?.as_str().map(str::to_owned)).collect(),
+        total,
+        complete: items.len() as u64 >= total,
+        updated: v.get("timestamp").and_then(number).unwrap_or_default(),
+    })
+}
+
+#[test]
+fn a_shortened_playlist_is_not_taken_for_all_of_it() {
+    let list = |length: u64| serde_json::json!({ "length": length, "timestamp": "1700000000000", "contents": { "items": [{ "uri": "spotify:track:a" }] } });
+    let all = playlist_contents(&list(1)).unwrap();
+    assert!(all.complete && all.uris.contains("spotify:track:a") && all.updated == 1_700_000_000_000);
+    assert!(!playlist_contents(&list(200)).unwrap().complete);
+    assert!(playlist_contents(&serde_json::json!({})).is_none());
+}
+
+#[cfg(test)]
+mod radio_tests {
+    use super::*;
+
+    fn track(id: &str) -> Track {
+        Track {
+            uri: format!("spotify:track:{id}"),
+            title: id.into(),
+            playable: true,
+            ..Default::default()
+        }
+    }
+
+    fn titles(tracks: &[Track]) -> Vec<&str> {
+        tracks.iter().map(|t| t.title.as_str()).collect()
+    }
+
+    #[test]
+    fn selected_seed_omitted_from_radio_needs_no_metadata_fetch() {
+        let selected = track("seed");
+        let mut tracks = vec![track("a"), track("b")];
+        assert!(radio_seed_first(
+            &mut tracks,
+            "spotify:track:seed",
+            Some(selected)
+        ));
+        assert_eq!(titles(&tracks), ["seed", "a", "b"]);
+    }
+
+    #[test]
+    fn selected_seed_is_the_only_seed_and_preserves_recommendation_order() {
+        let mut selected = track("seed");
+        selected.title = "Selected song".into();
+        let mut tracks = vec![
+            track("a"),
+            track("seed"),
+            track("b"),
+            track("seed"),
+            track("a"),
+        ];
+        assert!(radio_seed_first(
+            &mut tracks,
+            "spotify:track:seed",
+            Some(selected)
+        ));
+        assert_eq!(titles(&tracks), ["Selected song", "a", "b", "a"]);
+    }
+
+    #[test]
+    fn returned_seed_is_moved_first_without_a_selection() {
+        for position in 0..=2 {
+            let mut tracks = vec![track("a"), track("b")];
+            tracks.insert(position, track("seed"));
+            tracks.push(track("seed"));
+            assert!(radio_seed_first(&mut tracks, "spotify:track:seed", None));
+            assert_eq!(titles(&tracks), ["seed", "a", "b"]);
+        }
+    }
+
+    #[test]
+    fn missing_seed_requests_a_fetch_then_accepts_the_fetched_seed() {
+        let mut tracks = vec![track("a"), track("b")];
+        assert!(!radio_seed_first(&mut tracks, "spotify:track:seed", None));
+        assert_eq!(titles(&tracks), ["a", "b"]);
+        assert!(radio_seed_first(
+            &mut tracks,
+            "spotify:track:seed",
+            Some(track("seed"))
+        ));
+        assert_eq!(titles(&tracks), ["seed", "a", "b"]);
+    }
+
+    #[test]
+    fn unrelated_or_unplayable_selection_is_not_used_as_the_seed() {
+        let mut unavailable = track("seed");
+        unavailable.playable = false;
+        for selected in [track("other"), unavailable] {
+            let mut tracks = vec![track("a"), track("b")];
+            assert!(!radio_seed_first(
+                &mut tracks,
+                "spotify:track:seed",
+                Some(selected.clone())
+            ));
+            assert_eq!(titles(&tracks), ["a", "b"]);
+            tracks.push(track("seed"));
+            assert!(radio_seed_first(
+                &mut tracks,
+                "spotify:track:seed",
+                Some(selected)
+            ));
+            assert_eq!(titles(&tracks), ["seed", "a", "b"]);
+        }
+    }
+
+    #[test]
+    fn empty_radio_keeps_the_selected_song() {
+        let mut tracks = Vec::new();
+        assert!(radio_seed_first(
+            &mut tracks,
+            "spotify:track:seed",
+            Some(track("seed"))
+        ));
+        assert_eq!(titles(&tracks), ["seed"]);
+    }
+
+    #[test]
+    fn webp_cover_images_decode_cleanly() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([220, 40, 90, 255]),
+        ))
+        .write_to(&mut buf, image::ImageFormat::WebP)
+        .unwrap();
+        let bytes = buf.into_inner();
+        assert_eq!(
+            image::guess_format(&bytes).unwrap(),
+            image::ImageFormat::WebP
+        );
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (4, 4));
+    }
+}

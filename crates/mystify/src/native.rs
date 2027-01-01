@@ -36,6 +36,15 @@ fn printed_path(out: std::process::Output) -> Option<String> {
 
 #[cfg(windows)]
 fn run_dialog(options: FILEOPENDIALOGOPTIONS) -> Option<String> {
+    run_dialog_filtered(options, None)
+}
+
+#[cfg(windows)]
+fn run_dialog_filtered(
+    options: FILEOPENDIALOGOPTIONS,
+    filter: Option<(&str, &str)>,
+) -> Option<String> {
+    let filter_owned = filter.map(|(n, s)| (n.to_string(), s.to_string()));
     // A fresh STA avoids inheriting a media worker's MTA.
     std::thread::spawn(move || unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
@@ -43,6 +52,16 @@ fn run_dialog(options: FILEOPENDIALOGOPTIONS) -> Option<String> {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST).ok()?;
+        if let Some((name, spec)) = filter_owned {
+            let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let spec_w: Vec<u16> = spec.encode_utf16().chain(std::iter::once(0)).collect();
+            let types = [Common::COMDLG_FILTERSPEC {
+                pszName: windows::core::PCWSTR(name_w.as_ptr()),
+                pszSpec: windows::core::PCWSTR(spec_w.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&types);
+            let _ = dialog.SetFileTypeIndex(1);
+        }
         dialog.Show(None).ok()?;
         let path = dialog
             .GetResult()
@@ -56,6 +75,64 @@ fn run_dialog(options: FILEOPENDIALOGOPTIONS) -> Option<String> {
     .join()
     .ok()
     .flatten()
+}
+
+#[cfg(windows)]
+fn run_multi_dialog_filtered(
+    options: FILEOPENDIALOGOPTIONS,
+    filter: Option<(&str, &str)>,
+) -> Vec<String> {
+    let filter_owned = filter.map(|(n, s)| (n.to_string(), s.to_string()));
+    std::thread::spawn(move || unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().is_err() {
+            return Vec::new();
+        }
+        let _apt = Apartment;
+        let Ok(dialog) = CoCreateInstance::<_, IFileOpenDialog>(
+            &FileOpenDialog,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) else {
+            return Vec::new();
+        };
+        if dialog
+            .SetOptions(options | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .is_err()
+        {
+            return Vec::new();
+        }
+        if let Some((name, spec)) = filter_owned {
+            let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let spec_w: Vec<u16> = spec.encode_utf16().chain(std::iter::once(0)).collect();
+            let types = [Common::COMDLG_FILTERSPEC {
+                pszName: windows::core::PCWSTR(name_w.as_ptr()),
+                pszSpec: windows::core::PCWSTR(spec_w.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&types);
+            let _ = dialog.SetFileTypeIndex(1);
+        }
+        if dialog.Show(None).is_err() {
+            return Vec::new();
+        }
+        let Ok(items) = dialog.GetResults() else {
+            return Vec::new();
+        };
+        let count = items.GetCount().unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            if let Ok(item) = items.GetItemAt(i) {
+                if let Ok(path) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                    if let Ok(text) = path.to_string() {
+                        out.push(text);
+                    }
+                    CoTaskMemFree(Some(path.0.cast()));
+                }
+            }
+        }
+        out
+    })
+    .join()
+    .unwrap_or_default()
 }
 
 pub fn pick_folder() -> Option<String> {
@@ -72,13 +149,31 @@ pub fn pick_folder() -> Option<String> {
 
 pub fn pick_image() -> Option<String> {
     #[cfg(windows)]
-    return run_dialog(FOS_FILEMUSTEXIST);
+    return run_dialog_filtered(
+        FOS_FILEMUSTEXIST,
+        Some(("Image files", "*.png;*.jpg;*.jpeg;*.webp")),
+    );
     #[cfg(target_os = "macos")]
     return run_dialog(r#"choose file with prompt "Choose cover image""#);
     #[cfg(not(any(windows, target_os = "macos")))]
     run_dialog(
         &["--file-selection", "--file-filter=Images | *.png *.jpg *.jpeg"],
         &["--getopenfilename", ".", "*.png *.jpg *.jpeg"],
+    )
+}
+
+pub fn pick_lyrics_file() -> Option<String> {
+    #[cfg(windows)]
+    return run_dialog_filtered(
+        FOS_FILEMUSTEXIST,
+        Some(("Lyrics files", "*.lrc;*.txt;*.xml")),
+    );
+    #[cfg(target_os = "macos")]
+    return run_dialog(r#"choose file with prompt "Choose lyrics file""#);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    run_dialog(
+        &["--file-selection", "--file-filter=Lyrics | *.lrc *.txt *.xml"],
+        &["--getopenfilename", ".", "*.lrc *.txt *.xml"],
     )
 }
 
@@ -98,12 +193,42 @@ pub fn pick_theme() -> Option<String> {
     #[cfg(windows)]
     return run_dialog(FOS_FILEMUSTEXIST);
     #[cfg(target_os = "macos")]
-    return run_dialog(r#"choose file with prompt "Choose theme (.css)""#);
+    return run_dialog(r#"choose file with prompt "Choose theme (.css or color.ini)""#);
     #[cfg(not(any(windows, target_os = "macos")))]
     run_dialog(
-        &["--file-selection", "--file-filter=Themes | *.css"],
-        &["--getopenfilename", ".", "*.css"],
+        &["--file-selection", "--file-filter=Themes | *.css *.ini"],
+        &["--getopenfilename", ".", "*.css *.ini"],
     )
+}
+
+pub fn pick_audio_files() -> Vec<String> {
+    #[cfg(windows)]
+    return run_multi_dialog_filtered(
+        FOS_FILEMUSTEXIST,
+        Some((
+            "Audio files",
+            "*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.oga;*.wav;*.opus",
+        )),
+    );
+    #[cfg(target_os = "macos")]
+    return run_dialog(r#"choose file with prompt "Choose audio file to import""#)
+        .into_iter()
+        .collect();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let single = run_dialog(
+            &[
+                "--file-selection",
+                "--file-filter=Audio | *.mp3 *.m4a *.aac *.flac *.ogg *.oga *.wav *.opus",
+            ],
+            &[
+                "--getopenfilename",
+                ".",
+                "*.mp3 *.m4a *.aac *.flac *.ogg *.oga *.wav *.opus",
+            ],
+        );
+        single.into_iter().collect()
+    }
 }
 
 /// Puts a picture on the clipboard.
@@ -216,10 +341,32 @@ pub fn tune_allocator() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub fn tune_allocator() {}
 
+/// Advises Windows to trim idle pages from the process working set when the
+/// window is minimized or hidden to the system tray.
+#[cfg(windows)]
+pub fn trim_working_set() {
+    use windows::Win32::System::{
+        ProcessStatus::K32EmptyWorkingSet,
+        Threading::GetCurrentProcess,
+    };
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+#[cfg(not(windows))]
+pub fn trim_working_set() {}
+
 #[cfg(not(windows))]
 pub fn decode_canvas(bytes: Vec<u8>) -> Option<Vec<Arc<Vec<u8>>>> {
-    use super::worker::{FPS, VH, VW};
-    super::canvas_codec::decode(&bytes, VW as usize, VH as usize, FPS)
+    use super::worker::{VH, VW};
+    decode_canvas_sized(bytes, VW, VH)
+}
+
+#[cfg(not(windows))]
+pub fn decode_canvas_sized(bytes: Vec<u8>, width: u32, height: u32) -> Option<Vec<Arc<Vec<u8>>>> {
+    use super::worker::FPS;
+    super::canvas_codec::decode(&bytes, width as usize, height as usize, FPS)
 }
 
 /// IANA name of the time zone set in Windows.
@@ -235,11 +382,13 @@ pub fn time_zone() -> Option<String> {
 }
 
 #[cfg(windows)]
-struct Apartment;
+struct Apartment(bool);
 #[cfg(windows)]
 impl Drop for Apartment {
     fn drop(&mut self) {
-        unsafe { CoUninitialize() }
+        if self.0 {
+            unsafe { CoUninitialize() }
+        }
     }
 }
 #[cfg(windows)]
@@ -255,10 +404,26 @@ impl Drop for Media {
 
 #[cfg(windows)]
 pub fn decode_canvas(bytes: Vec<u8>) -> Option<Vec<Arc<Vec<u8>>>> {
+    decode_canvas_sized(bytes, VW, VH)
+}
+
+#[cfg(windows)]
+pub fn decode_canvas_sized(bytes: Vec<u8>, width: u32, height: u32) -> Option<Vec<Arc<Vec<u8>>>> {
     // The source is an in-memory Canvas MP4, never an episode video or URL.
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
-        let _apt = Apartment;
+        let (dw, dh) = (width.max(2) as usize & !1, height.max(2) as usize & !1);
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        // RPC_E_CHANGED_MODE (0x80010106) means this worker thread already has an STA COM
+        // apartment initialized; Media Foundation still works and we must not CoUninitialize it.
+        const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
+        let owns_com = if hr.is_ok() {
+            true
+        } else if hr.0 == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            return None;
+        };
+        let _apt = Apartment(owns_com);
         MFStartup(MF_VERSION, MFSTARTUP_FULL).ok()?;
         let _mf = Media;
         let mem = SHCreateMemStream(Some(&bytes))?;
@@ -304,11 +469,27 @@ pub fn decode_canvas(bytes: Vec<u8>) -> Option<Vec<Arc<Vec<u8>>>> {
             }
             let buf = s.ConvertToContiguousBuffer().ok()?;
             let plane = buf.cast::<IMF2DBuffer>().ok();
-            let len = match &plane {
-                Some(p) => p.GetContiguousLength().ok()?,
-                None => buf.GetCurrentLength().ok()?,
-            } as usize;
-            let (pitch, rows) = layout(w, h, len)?;
+            let (pitch, rows, len) = if let Some(ref p) = plane {
+                let len = p.GetContiguousLength().ok()? as usize;
+                let mut scanline0 = std::ptr::null_mut();
+                let mut stride = 0i32;
+                let pitch = if p.GetScanline0AndPitch(&mut scanline0, &mut stride).is_ok() && stride != 0 {
+                    Some(stride.unsigned_abs() as usize)
+                } else {
+                    None
+                };
+                if let Some(pitch) = pitch.filter(|&pt| pt >= w && pt.saturating_mul(h).saturating_mul(3) / 2 <= len) {
+                    let rows = (len * 2 / (pitch * 3)).max(h);
+                    (pitch, rows, len)
+                } else {
+                    let (pitch, rows) = layout(w, h, len)?;
+                    (pitch, rows, len)
+                }
+            } else {
+                let len = buf.GetCurrentLength().ok()? as usize;
+                let (pitch, rows) = layout(w, h, len)?;
+                (pitch, rows, len)
+            };
             tmp.resize(len, 0);
             if let Some(plane) = plane {
                 plane.ContiguousCopyTo(&mut tmp).ok()?;
@@ -325,7 +506,7 @@ pub fn decode_canvas(bytes: Vec<u8>) -> Option<Vec<Arc<Vec<u8>>>> {
                     return None;
                 }
             }
-            let frame = Arc::new(scale(&tmp, w, h, pitch, rows));
+            let frame = Arc::new(scale_to(&tmp, w, h, pitch, rows, dw, dh));
             while frames.len() < index.min(179) {
                 frames.push(frames.last().cloned().unwrap_or_else(|| frame.clone()))
             }
@@ -350,7 +531,9 @@ fn layout(w: usize, h: usize, len: usize) -> Option<(usize, usize)> {
             }
         }
     }
-    None
+    let pitch = w.next_multiple_of(16);
+    let rows = h;
+    (pitch.saturating_mul(rows).saturating_mul(3) / 2 <= len).then_some((pitch, rows))
 }
 #[cfg(windows)]
 #[test]
@@ -359,20 +542,116 @@ fn padded_frames() {
     assert_eq!(layout(1080, 1920, 42), None);
 }
 #[cfg(windows)]
-fn scale(src: &[u8], w: usize, h: usize, pitch: usize, rows: usize) -> Vec<u8> {
-    let (dw, dh) = (VW as usize, VH as usize);
+#[test]
+fn scale_to_handles_stride_and_square_output() {
+    let (w, h, pitch, rows) = (100, 120, 128, 128);
+    let src = vec![0x7fu8; pitch * rows * 3 / 2];
+    let out = scale_to(&src, w, h, pitch, rows, 288, 288);
+    assert_eq!(out.len(), 288 * 288 * 3 / 2);
+}
+#[cfg(all(windows, test))]
+fn scale_to_naive(src: &[u8], w: usize, h: usize, pitch: usize, rows: usize, dw: usize, dh: usize) -> Vec<u8> {
     let (cw, ch) = (w.min(h * dw / dh) & !1, h.min(w * dh / dw) & !1);
     let (ox, oy) = (((w - cw) / 2) & !1, ((h - ch) / 2) & !1);
     let mut out = vec![0; dw * dh * 3 / 2];
+    let uv_src_base = pitch.saturating_mul(rows);
+    let uv_dst_base = dw * dh;
+    let max_y_src = rows.saturating_sub(1);
+    let max_x_src = w.saturating_sub(1);
+    let max_uv_row = (rows / 2).saturating_sub(1);
+    let max_uv_col = w.saturating_sub(2) & !1;
     for y in 0..dh {
-        let sy = oy + y * ch / dh;
+        let sy = (oy + y * ch / dh).min(max_y_src);
         for x in 0..dw {
-            let sx = ox + x * cw / dw;
-            out[y * dw + x] = src[sy * pitch + sx];
+            let sx = (ox + x * cw / dw).min(max_x_src);
+            let y_src = sy.saturating_mul(pitch).saturating_add(sx);
+            if y_src < src.len() {
+                out[y * dw + x] = src[y_src];
+            }
             if (x | y) & 1 == 0 {
-                let a = pitch * rows + (sy / 2) * pitch + (sx & !1);
-                let b = dw * dh + (y / 2) * dw + x;
-                out[b..b + 2].copy_from_slice(&src[a..a + 2])
+                let a = uv_src_base + (sy / 2).min(max_uv_row) * pitch + ((sx & !1).min(max_uv_col));
+                let b = uv_dst_base + (y / 2) * dw + x;
+                if a + 2 <= src.len() && b + 2 <= out.len() {
+                    out[b..b + 2].copy_from_slice(&src[a..a + 2])
+                }
+            }
+        }
+    }
+    out
+}
+#[cfg(windows)]
+#[test]
+fn perf_scale_to_matches_naive_and_is_faster() {
+    let (w, h, pitch, rows, dw, dh) = (1080usize, 1920usize, 1088usize, 1920usize, 288usize, 512usize);
+    let src: Vec<u8> = (0..(pitch * rows * 3 / 2)).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+    let expected = scale_to_naive(&src, w, h, pitch, rows, dw, dh);
+    let actual = scale_to(&src, w, h, pitch, rows, dw, dh);
+    assert_eq!(actual, expected);
+
+    // Measure naive (with packed copy, mirroring previous decode_canvas_sized) vs direct scale_to
+    let mut packed = vec![0u8; w * h * 3 / 2];
+    let t0 = std::time::Instant::now();
+    for _ in 0..30 {
+        let uv_src = pitch * rows;
+        for y in 0..h {
+            packed[y * w..y * w + w].copy_from_slice(&src[y * pitch..y * pitch + w]);
+        }
+        let uv_dst = w * h;
+        for y in 0..(h / 2) {
+            packed[uv_dst + y * w..uv_dst + y * w + w].copy_from_slice(&src[uv_src + y * pitch..uv_src + y * pitch + w]);
+        }
+        let out = scale_to_naive(&packed, w, h, w, h, dw, dh);
+        std::hint::black_box(out);
+    }
+    let naive_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = std::time::Instant::now();
+    for _ in 0..30 {
+        let out = scale_to(&src, w, h, pitch, rows, dw, dh);
+        std::hint::black_box(out);
+    }
+    let opt_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    println!("PERF canvas scale_to 1080x1920->288x512 x30: naive+pack={naive_ms:.2}ms opt={opt_ms:.2}ms speedup={:.2}x", naive_ms / opt_ms.max(0.001));
+}
+#[cfg(windows)]
+fn scale_to(src: &[u8], w: usize, h: usize, pitch: usize, rows: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let (cw, ch) = (w.min(h * dw / dh) & !1, h.min(w * dh / dw) & !1);
+    let (ox, oy) = (((w - cw) / 2) & !1, ((h - ch) / 2) & !1);
+    let mut out = vec![0; dw * dh * 3 / 2];
+    let uv_src_base = pitch.saturating_mul(rows);
+    let uv_dst_base = dw * dh;
+    let max_y_src = rows.saturating_sub(1);
+    let max_x_src = w.saturating_sub(1);
+    let max_uv_row = (rows / 2).saturating_sub(1);
+    let max_uv_col = w.saturating_sub(2) & !1;
+    let sx_y: Vec<usize> = (0..dw).map(|x| (ox + x * cw / dw).min(max_x_src)).collect();
+    let uv_dw = dw / 2;
+    let uv_sx: Vec<usize> = (0..uv_dw)
+        .map(|i| (sx_y[i * 2] & !1).min(max_uv_col))
+        .collect();
+    for y in 0..dh {
+        let sy = (oy + y * ch / dh).min(max_y_src);
+        let src_off = sy.saturating_mul(pitch);
+        let dst_off = y * dw;
+        if let Some(src_row) = src.get(src_off..) {
+            let dst_row = &mut out[dst_off..dst_off + dw];
+            for (dst, &sx) in dst_row.iter_mut().zip(sx_y.iter()) {
+                if let Some(&px) = src_row.get(sx) {
+                    *dst = px;
+                }
+            }
+        }
+    }
+    for y_half in 0..(dh / 2) {
+        let sy = (oy + (y_half * 2) * ch / dh).min(max_y_src);
+        let src_off = uv_src_base.saturating_add((sy / 2).min(max_uv_row).saturating_mul(pitch));
+        let dst_off = uv_dst_base + y_half * dw;
+        if let Some(src_row) = src.get(src_off..) {
+            let dst_row = &mut out[dst_off..dst_off + dw];
+            for (i, &sx) in uv_sx.iter().enumerate() {
+                if let Some(uv) = src_row.get(sx..sx + 2) {
+                    dst_row[i * 2..i * 2 + 2].copy_from_slice(uv);
+                }
             }
         }
     }

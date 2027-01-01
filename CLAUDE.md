@@ -19,3 +19,7 @@ is not a reason. When they ask:
 4. Run the `Release` workflow on `main`. It tests, builds the Windows installer, and publishes the
    release with its tag, checksums and list of changes.
 5. Look at the finished release, then give the owner its link.
+
+**Important:** Never package, commit, or upload `Stopify.exe`, `Stopify-*-Portable.exe`, or any
+`Stopify`-named binary in releases. The app is **Mystify** only; Windows releases must only include
+`Mystify-<version>-Setup.exe`, `Mystify-<version>-Portable.exe`, and `SHA256SUMS.txt`.

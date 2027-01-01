@@ -35,7 +35,10 @@ fn login_screens() {
         stored_skin: Some(Skin::Glass),
         stored_theme: Default::default(),
         stored_window: None,
+        stored_startup_monitor: None,
+        monitors: Vec::new(),
         mini: mini::MiniWindow::default(),
+        idle_trimmed: false,
     };
     let save = |h: &Headless, name: &str| {
         if let Some(dir) = std::env::var_os("MYSTIFY_SETUP_SHOTS") {

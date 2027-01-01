@@ -32,10 +32,12 @@ pub(crate) struct Engine {
     pub(crate) sessions: listening::Sessions,
     pub(crate) pause_on_disconnect: bool,
     pub(crate) reopening_output: bool,
+    casting: bool,
     pub(crate) sleep_gain: f32,
     pub(crate) sleep_at_end: bool,
     pub(crate) output: Option<String>,
     pub(crate) shared: Arc<Mutex<Arc<PlayerState>>>,
+    pub(crate) waker: PlayerWaker,
     pub(crate) rx: Receiver<PlayerCommand>,
     pub(crate) loader: Loader,
     /// The download behind the current track, if it did not come from the cache.
@@ -50,6 +52,8 @@ pub(crate) struct Engine {
     pub(crate) stop_requested: bool,
     pub(crate) autoplay: Option<AutoplayJob>,
     pub(crate) autoplay_suppress: Option<(String, String)>,
+    pub(crate) smart_shuffle: Option<AutoplayJob>,
+    pub(crate) smart_suppress: Option<(String, String)>,
     pub(crate) eq: Arc<EqShared>,
     /// The pending track was chosen by playback finishing, not by a user action.
     pub(crate) pending_auto: bool,
@@ -61,6 +65,12 @@ pub(crate) struct Engine {
     pub(crate) preview: Option<preview::Preview>,
     /// The preview paused the main output and has not resumed it yet.
     pub(crate) preview_holds_main: bool,
+    /// True once `reset_track` or `follow_blend` has actually started playing a track in the current session.
+    pub(crate) pitch_track_started: bool,
+    /// Crossfade immediately on manual skip / track selection when crossfade is on.
+    pub(crate) manual_crossfade: bool,
+    /// Keep `self.player` alive across the pending load so the next track can crossfade into it.
+    pub(crate) keep_player_for_crossfade: bool,
 }
 
 impl Engine {
@@ -70,6 +80,7 @@ impl Engine {
         loader: Loader,
         cache: AudioCache,
         eq: Arc<EqShared>,
+        waker: PlayerWaker,
     ) -> Self {
         let state = PlayerState {
             auto_advance: true,
@@ -80,9 +91,11 @@ impl Engine {
             sessions: Default::default(),
             pause_on_disconnect: false,
             reopening_output: false,
+            casting: false,
             sleep_gain: 1.,
             sleep_at_end: false,
             shared,
+            waker,
             rx,
             loader,
             active: None,
@@ -96,6 +109,8 @@ impl Engine {
             stop_requested: false,
             autoplay: None,
             autoplay_suppress: None,
+            smart_shuffle: None,
+            smart_suppress: None,
             eq,
             pending_auto: false,
             auto_skips: 0,
@@ -105,6 +120,9 @@ impl Engine {
             bypassed_from: None,
             preview: None,
             preview_holds_main: false,
+            pitch_track_started: false,
+            manual_crossfade: false,
+            keep_player_for_crossfade: false,
         }
     }
 
@@ -178,6 +196,7 @@ impl Engine {
             Ok(Ok(tracks)) => {
                 self.autoplay = None;
                 if self.queue.append_autoplay(tracks) > 0 {
+                    self.queue.reorder_autoplay();
                     self.sync_queue_state();
                     self.publish();
                     if self.state.playing && self.queue.auto_advance {
@@ -193,12 +212,102 @@ impl Engine {
         }
     }
 
+    pub(crate) fn smart_shuffle_seed(&self) -> Option<(String, String)> {
+        let context = &self.queue.context_uri;
+        if mystify_core::local_files::is_local_uri(context) {
+            return None;
+        }
+        let seed = self
+            .queue
+            .current_ref()
+            .filter(|t| t.uri.starts_with("spotify:track:"))
+            .map(|t| t.uri.clone())
+            .or_else(|| {
+                self.state
+                    .now_playing
+                    .as_ref()
+                    .filter(|t| t.uri.starts_with("spotify:track:"))
+                    .map(|t| t.uri.clone())
+            })
+            .or_else(|| {
+                self.queue
+                    .context_tracks
+                    .iter()
+                    .find(|t| t.is_playable() && t.uri.starts_with("spotify:track:"))
+                    .map(|t| t.uri.clone())
+            })?;
+        let context = if context == catalog::COLLECTION_TRACKS_URI {
+            catalog::LIKED_SONGS_URI.to_string()
+        } else if context.starts_with("spotify:") {
+            context.clone()
+        } else if self.queue.context_tracks.len() > 1 {
+            seed.clone()
+        } else {
+            return None;
+        };
+        Some((context, seed))
+    }
+
+    pub(crate) fn maybe_prefetch_smart_shuffle(&mut self) {
+        if !self.queue.needs_smart_tracks() {
+            return;
+        }
+        let Some((context, recent)) = self.smart_shuffle_seed() else {
+            return;
+        };
+        let key = (context.clone(), recent.clone());
+        if self.smart_suppress.as_ref() == Some(&key) {
+            return;
+        }
+        if self.smart_shuffle.as_ref().is_some_and(|j| j.key == key) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let (sp, api) = (self.loader.sp.clone(), self.loader.api.clone());
+        self.loader.spawn(async move {
+            let res = catalog::load_autoplay(&sp, &api, &context, &recent)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+        self.smart_shuffle = Some(AutoplayJob { key, rx });
+    }
+
+    pub(crate) fn absorb_smart_shuffle(&mut self) {
+        let fetched = match self.smart_shuffle.as_ref() {
+            Some(job) => Some((job.key.clone(), job.rx.try_recv())),
+            None => None,
+        };
+        let Some((key, res)) = fetched else {
+            return;
+        };
+        match res {
+            Ok(Ok(tracks)) => {
+                self.smart_shuffle = None;
+                if self.queue.apply_smart_tracks(tracks) > 0 {
+                    self.sync_queue_state();
+                    self.publish();
+                    if self.state.playing && self.queue.auto_advance {
+                        self.prefetch_next();
+                    }
+                } else {
+                    self.smart_suppress = Some(key);
+                }
+            }
+            Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                self.smart_shuffle = None;
+                self.smart_suppress = Some(key);
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
     pub(crate) fn empty_next(&mut self) {
         self.state.empty_next_serial = self.state.empty_next_serial.wrapping_add(1);
         self.publish();
     }
 
-    /// Manual Next at the end of a context: fetch/attach autoplay and start it.
+    /// Fetch a continuation for a manual skip or a receiver that finished its queue.
     pub(crate) fn next_from_autoplay(&mut self) -> bool {
         if !self.can_autoplay() || self.autoplay_seed().is_none() {
             self.empty_next();
@@ -219,6 +328,7 @@ impl Engine {
                 return true;
             }
             if self.queue.append_autoplay(tracks) > 0 {
+                self.queue.reorder_autoplay();
                 if let Some(t) = self.queue.next_track(true) {
                     self.sync_queue_state();
                     self.pending = Some(t);
@@ -256,6 +366,7 @@ impl Engine {
                         self.pending = None;
                         self.pending_seek = None;
                         self.stop_requested = true;
+                        self.pitch_track_started = false;
                         self.state.playing = false;
                         self.state.paused = false;
                         self.state.audio_loading = false;
@@ -339,9 +450,16 @@ impl Engine {
         self.prefetch_uri(&uri);
     }
 
-    pub(crate) fn publish(&self) {
+    pub(crate) fn publish_quiet(&self) {
         let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         *g = Arc::new(self.state.clone());
+    }
+
+    pub(crate) fn publish(&self) {
+        self.publish_quiet();
+        if let Some(wake) = self.waker.get() {
+            wake();
+        }
     }
 
     pub(crate) fn sync_queue_state(&mut self) {
@@ -361,6 +479,7 @@ impl Engine {
     }
 
     pub(crate) fn fade_player(&mut self) {
+        self.keep_player_for_crossfade = false;
         // The next track can load while the old one fades out.
         let next = self.pending.as_ref().filter(|t| t.narration.is_none());
         if let Some(uri) = next.map(|t| t.uri.clone()) {
@@ -372,9 +491,41 @@ impl Engine {
             self.publish();
         }
         if let Some(player) = self.player.take() {
-            player.fade_out(Duration::from_millis(190));
+            if self.pending.is_some() {
+                player.fade_out_fast(Duration::from_millis(60));
+            } else {
+                player.fade_out(Duration::from_millis(190));
+            }
         }
         self.end_blend();
+    }
+
+    pub(crate) fn can_manual_crossfade(&self) -> bool {
+        self.manual_crossfade
+            && self.queue.crossfade_ms > 0
+            && !self.casting
+            && self.state.is_playing()
+            && self.player.is_some()
+            && self.pending_seek.is_none()
+            && self.pending.as_ref().is_some_and(|t| t.narration.is_none())
+    }
+
+    pub(crate) fn prepare_manual_crossfade(&mut self) {
+        if let Some(uri) = self.pending.as_ref().filter(|t| t.narration.is_none()).map(|t| t.uri.clone()) {
+            self.start_load(&uri);
+        }
+        if self.state.ab_repeat_available || self.state.ab_repeat != AbRepeat::Off {
+            self.state.ab_repeat_available = false;
+            self.state.ab_repeat.clear();
+            self.publish();
+        }
+        self.coming = None;
+        self.bypassed_from = None;
+        self.state.mixing_from = None;
+        if let Some(player) = &self.player {
+            let _ = player.drop_next();
+        }
+        self.keep_player_for_crossfade = true;
     }
 
     /// How long the player bar shows for a song: cut at the point where a mix takes over, so
@@ -436,7 +587,7 @@ impl Engine {
     pub(crate) fn open_cached(&self, uri: &str) -> Option<(u32, StreamDecoder)> {
         let (format, file) = self.cache.open(uri)?;
         self.cache.touch(uri);
-        match cached_decoder(uri, file) {
+        match cached_decoder(uri, file, || self.cache.open(uri).map(|(_, f)| f)) {
             Ok(decoder) => {
                 Some((format, decoder))
             }
@@ -536,10 +687,19 @@ impl Engine {
                 if cached.is_none() && !mystify_core::local_files::is_local_uri(&uri) {
                     return;
                 }
+                let cache = self.cache.clone();
                 let (tx, rx) = mpsc::channel();
                 std::thread::spawn(move || {
                     let opened = match cached {
-                        Some((format, file)) => cached_decoder(&uri, file).map(|audio| (format, audio)),
+                        Some((format, file)) => {
+                            cached_decoder(&uri, file, || {
+                                cache
+                                    .open(&uri)
+                                    .or_else(|| cache.open(&known_relink(&uri)?))
+                                    .map(|(_, f)| f)
+                            })
+                            .map(|audio| (format, audio))
+                        }
                         None => mystify_core::local_files::path_for_uri(&uri)
                             .ok_or_else(|| "local file is not registered".to_string())
                             .and_then(|path| local_decoder(&uri, &path))
@@ -593,6 +753,8 @@ impl Engine {
             self.queue.advance_to(&track.uri);
             self.state.from_context = self.queue.started(&track, false);
             self.auto_skips = 0;
+            self.eq.reset_pitch_if_current_only();
+            self.pitch_track_started = true;
             self.state.playback_generation = self.state.playback_generation.wrapping_add(1);
             self.state.finished_serial = self.state.finished_serial.wrapping_add(1);
             self.state.position_ms = player.position_ms();
@@ -615,6 +777,10 @@ impl Engine {
     }
 
     pub(crate) fn fail(&mut self, message: String) {
+        self.keep_player_for_crossfade = false;
+        if self.player.is_some() {
+            self.fade_player();
+        }
         self.state.ab_repeat_available = false;
         self.state.ab_repeat.clear();
         self.state.audio_loading = false;
@@ -651,6 +817,10 @@ impl Engine {
                     continue 'load;
                 }
                 self.fail("This song is not available.".into());
+                return;
+            }
+            if self.casting {
+                self.select_for_cast(track);
                 return;
             }
             track = self.begin_track(track);
@@ -798,6 +968,34 @@ impl Engine {
 
     pub(crate) fn play_stream(&mut self, track: Track, format: u32, audio: StreamDecoder) {
         let sample_rate = audio.sample_rate();
+        let keep = std::mem::take(&mut self.keep_player_for_crossfade);
+        let audio = if keep
+            && self.manual_crossfade
+            && self.queue.crossfade_ms > 0
+            && self.pending_seek.is_none()
+        {
+            if let Some(existing) = self.player.take() {
+                match existing.crossfade_now(audio, track.duration_ms, self.queue.crossfade_ms) {
+                    Ok(()) => {
+                        self.start_output(Ok(existing), track.duration_ms, format, sample_rate);
+                        return;
+                    }
+                    Err(audio) => {
+                        existing.fade_out(Duration::from_millis(190));
+                        drop(existing);
+                        self.end_blend();
+                        audio
+                    }
+                }
+            } else {
+                audio
+            }
+        } else {
+            if self.player.is_some() {
+                self.fade_player();
+            }
+            audio
+        };
         let output = AudioOutput::play_decoder(
             audio, track.duration_ms, self.output.as_deref(), self.eq.clone(), self.state.volume * self.sleep_gain, &stream_title(&track),
         );
@@ -828,6 +1026,7 @@ impl Engine {
         self.state.audio_loading = false;
         self.state.playing = true;
         self.state.paused = false;
+        self.state.mixing = player.is_mixing();
         self.state.position_ms = 0;
         self.state.duration_ms = shown_ms;
         // Actual playable outputs share the existing seek API, regardless of source.
@@ -850,22 +1049,33 @@ impl Engine {
         }
         if let Some(ms) = self.pending_seek.take() {
             let target = ms.min(duration_ms);
-            let _ = player.seek_ms(target);
+            if target > 0 {
+                let _ = player.seek_ms(target);
+            }
             self.state.position_ms = target;
         }
         if let Some(track) = &self.state.now_playing {
             self.state.from_context = self.queue.started(track, self.sessions.once.is_some());
         }
         self.publish();
+        let was_mixing = player.is_mixing();
         self.player = Some(player);
         self.run_active(duration_ms);
-        self.end_blend();
+        if !was_mixing || self.player.is_none() {
+            self.end_blend();
+        }
     }
 
-    pub(crate) fn begin_track(&mut self, track: Track) -> Track {
+    fn reset_track(&mut self, track: &Track) {
         let reopening = std::mem::take(&mut self.reopening_output)
             && self.state.now_playing.as_ref().is_some_and(|t| t.uri == track.uri);
         if !reopening {
+            let same_unstarted = !self.pitch_track_started
+                && self.state.now_playing.as_ref().is_some_and(|t| t.uri == track.uri);
+            if self.pitch_track_started || (self.state.now_playing.is_some() && !same_unstarted) {
+                self.eq.reset_pitch_if_current_only();
+            }
+            self.pitch_track_started = true;
             self.state.playback_generation = self.state.playback_generation.wrapping_add(1);
         }
         self.state.ab_repeat_available = false;
@@ -877,17 +1087,66 @@ impl Engine {
         self.state.clip = self.sessions.in_clip();
         self.state.from_context = self.sessions.once.is_none() && self.queue.from_context();
         self.state.audio_loading = true;
-        self.state.playing = false;
+        self.state.playing = self.keep_player_for_crossfade && self.player.is_some();
         self.state.paused = false;
         self.state.position_ms = self.pending_seek.unwrap_or_default().min(track.duration_ms);
-        self.state.duration_ms = self.display_duration(&track, track.duration_ms);
+        self.state.duration_ms = self.display_duration(track, track.duration_ms);
         self.state.error = None;
         self.state.format_label.clear();
         self.state.stream_format = None;
         self.state.sample_rate = 0;
         self.stop_requested = false;
+    }
+
+    pub(crate) fn begin_track(&mut self, track: Track) -> Track {
+        self.reset_track(&track);
         self.publish();
         track
+    }
+
+    /// Select the next item without opening the laptop speakers. The cast worker
+    /// owns decoding and playback. Returning to the PC resumes this parked item.
+    fn select_for_cast(&mut self, track: Track) {
+        self.keep_player_for_crossfade = false;
+        if self.player.is_some() {
+            self.fade_player();
+        }
+        self.release_load(None);
+        self.pending_seek = None;
+        self.reopening_output = false;
+        self.reset_track(&track);
+        self.state.from_context = self.queue.started(&track, self.sessions.once.is_some());
+        self.sync_queue_state();
+        self.park_paused(0);
+    }
+
+    fn cast_finished(&mut self, generation: u64) -> bool {
+        // A manual skip may have reached the engine before the last TV poll.
+        if !self.casting || generation != self.state.playback_generation || self.pending.is_some()
+            || self.stop_requested || self.state.now_playing.is_none()
+        {
+            return false;
+        }
+        self.state.finished_serial = self.state.finished_serial.wrapping_add(1);
+        if self.finish_once() {
+            self.sleep_at_end = false;
+            return true;
+        }
+        if self.queue.auto_advance && !self.sleep_at_end {
+            let repeat = self.queue.repeat == RepeatMode::Track && self.state.now_playing.as_ref()
+                .is_some_and(|t| !self.queue.is_blocked(t));
+            let next = if repeat { self.state.now_playing.clone() } else { self.queue.next_track(true) };
+            if let Some(track) = next {
+                self.select_for_cast(track);
+                return true;
+            }
+            if self.can_autoplay() && self.autoplay_seed().is_some() {
+                return self.next_from_autoplay();
+            }
+        }
+        self.sleep_at_end = false;
+        self.park_paused(self.state.duration_ms);
+        true
     }
 
     /// Drains commands while a track is loading. Returns `true` if the current
@@ -918,6 +1177,10 @@ impl Engine {
                     self.state.audio_loading = true;
                 }
                 PlayerCommand::TogglePause | PlayerCommand::SetPaused(true) => {
+                    self.keep_player_for_crossfade = false;
+                    if self.player.is_some() {
+                        self.fade_player();
+                    }
                     held = self.pending.take().or_else(|| self.state.now_playing.clone());
                     self.state.now_playing = held.clone();
                     self.state.duration_ms = held.as_ref().map_or(0, |t| t.duration_ms);
@@ -928,9 +1191,14 @@ impl Engine {
                     interrupted = true;
                 }
                 PlayerCommand::Stop => {
+                    self.keep_player_for_crossfade = false;
+                    if self.player.is_some() {
+                        self.fade_player();
+                    }
                     self.pending = None;
                     self.pending_seek = None;
                     self.autoplay = None;
+                    self.pitch_track_started = false;
                     self.state.audio_loading = false;
                     self.state.playing = false;
                     self.state.paused = false;
@@ -938,8 +1206,15 @@ impl Engine {
                     self.publish();
                     interrupted = true;
                 }
+                PlayerCommand::SeekMsGuarded { generation, ms } => {
+                    if generation == self.state.playback_generation && self.pending.is_none() {
+                        self.pending_seek = Some(ms);
+                    }
+                }
                 PlayerCommand::SeekMs(ms) => {
-                    self.pending_seek = Some(ms);
+                    if self.pending.is_none() {
+                        self.pending_seek = Some(ms);
+                    }
                 }
                 other => {
                     if self.apply_meta_command(other) {
@@ -981,13 +1256,56 @@ impl Engine {
             PlayerCommand::ResumeSession(i) => return self.resume_session(i),
             PlayerCommand::SetSessionFile(path) => self.set_session_file(path),
             PlayerCommand::ClearSessions => self.clear_sessions(),
-            PlayerCommand::SetRecentTracks(uris) => self.queue.listening.set_recent(uris),
+            PlayerCommand::SetEarlier(tracks) => self.queue.set_earlier(tracks),
+            PlayerCommand::SetRecentTracks(uris) => {
+                if self.queue.listening.set_recent(uris)
+                    && self.queue.shuffle
+                    && self.queue.listening.mode == ShuffleMode::Fresh
+                {
+                    self.queue.reorder_active();
+                    self.sync_queue_state();
+                    self.publish();
+                }
+            }
+            PlayerCommand::SetLocalHistory(on) => self.set_local_history(on),
             PlayerCommand::SetSnoozes(until) => return self.set_snoozes(until),
+            PlayerCommand::SetHiddenTracks(tracks) => {
+                // A prepared handover may have started since the last published snapshot.
+                self.follow_blend();
+                self.queue.set_hidden_tracks(tracks);
+                if self.coming.as_ref().is_some_and(|song| self.queue.is_hidden(&song.track)) {
+                    if self.player.as_ref().is_none_or(|player| player.drop_next()) {
+                        self.coming = None;
+                    } else {
+                        self.follow_blend();
+                    }
+                }
+                let current = self.pending.as_ref().or(self.state.now_playing.as_ref());
+                let from_context = self.sessions.once.is_none() && if self.pending.is_some() {
+                    self.queue.from_context()
+                } else {
+                    self.state.from_context
+                };
+                if from_context && current.is_some_and(|track| self.queue.is_hidden(track))
+                    && (self.state.playing || self.state.audio_loading || self.pending.is_some())
+                {
+                    if !self.apply_meta_command(PlayerCommand::Next) {
+                        self.park_paused(self.state.position_ms);
+                        self.sync_queue_state();
+                        self.publish();
+                    }
+                    return true;
+                }
+                self.sync_queue_state();
+                self.publish();
+            }
             PlayerCommand::SetSmartCrossfade(on) => self.queue.listening.smart_crossfade = on,
+            PlayerCommand::SetManualCrossfade(on) => self.manual_crossfade = on,
             PlayerCommand::SetPauseOnDisconnect(on) => {
                 mystify_audio::playback::protect_output(on);
                 self.pause_on_disconnect = on;
             }
+            PlayerCommand::SetKeepQueue(on) => self.queue.keep_queue = on,
             PlayerCommand::SetSleepGain(gain) => {
                 self.sleep_gain = gain.clamp(0., 1.);
                 if let Some(player) = &self.player {
@@ -1001,6 +1319,12 @@ impl Engine {
             PlayerCommand::SetShuffleMode(mode) => {
                 if mode != self.queue.listening.mode {
                     self.queue.set_shuffle_mode(mode);
+                    if mode == ShuffleMode::Smart {
+                        self.smart_suppress = None;
+                        self.maybe_prefetch_smart_shuffle();
+                    } else {
+                        self.smart_shuffle = None;
+                    }
                     if self.queue.shuffle {
                         self.sync_queue_state();
                         self.publish();
@@ -1018,6 +1342,12 @@ impl Engine {
                 self.queue.skip_dj_speech = skip;
                 self.sync_queue_state();
                 self.publish();
+            }
+            PlayerCommand::ExtendContext { context_uri, tracks } => {
+                if self.queue.extend_context(&context_uri, tracks) > 0 {
+                    self.sync_queue_state();
+                    self.publish();
+                }
             }
             PlayerCommand::AppendDj { revision, tracks } => {
                 if self.queue.revision != revision || self.queue.before_dj.is_none() {
@@ -1049,12 +1379,24 @@ impl Engine {
             }
             PlayerCommand::ToggleShuffle => {
                 self.queue.toggle_shuffle();
+                if self.queue.shuffle {
+                    self.smart_suppress = None;
+                    self.maybe_prefetch_smart_shuffle();
+                } else {
+                    self.smart_shuffle = None;
+                }
                 self.sessions.save(&self.queue);
                 self.sync_queue_state();
                 self.publish();
             }
             PlayerCommand::SetShuffle(on) => {
                 self.queue.set_shuffle(on);
+                if self.queue.shuffle {
+                    self.smart_suppress = None;
+                    self.maybe_prefetch_smart_shuffle();
+                } else {
+                    self.smart_shuffle = None;
+                }
                 self.sessions.save(&self.queue);
                 self.sync_queue_state();
                 self.publish();
@@ -1128,6 +1470,9 @@ impl Engine {
                 self.queue.set_context(label, uri, tracks, start);
                 self.autoplay = None;
                 self.autoplay_suppress = None;
+                self.smart_shuffle = None;
+                self.smart_suppress = None;
+                self.maybe_prefetch_smart_shuffle();
                 self.auto_skips = 0;
                 self.pending_auto = false;
                 self.sync_queue_state();
@@ -1144,6 +1489,8 @@ impl Engine {
                 self.queue.set_single(t.clone());
                 self.autoplay = None;
                 self.autoplay_suppress = None;
+                self.smart_shuffle = None;
+                self.smart_suppress = None;
                 self.auto_skips = 0;
                 self.pending_auto = false;
                 self.sync_queue_state();
@@ -1151,6 +1498,15 @@ impl Engine {
                 self.pending_seek = None;
                 return true;
             }
+            PlayerCommand::SetCastOutput(on) => {
+                self.casting = on;
+                if on && self.pending.is_none() && self.state.now_playing.is_some() {
+                    self.release_load(None);
+                    self.park_paused(self.state.position_ms);
+                    return true;
+                }
+            }
+            PlayerCommand::CastFinished { generation } => return self.cast_finished(generation),
             PlayerCommand::Next => {
                 self.state.skip_serial = self.state.skip_serial.wrapping_add(1);
                 self.state.skipped_generation = self.state.playback_generation;
@@ -1196,7 +1552,10 @@ impl Engine {
                 self.pending = None;
                 self.pending_seek = None;
                 self.autoplay = None;
+                self.smart_shuffle = None;
+                self.smart_suppress = None;
                 self.stop_requested = true;
+                self.pitch_track_started = false;
                 self.state.ab_repeat_available = false;
                 self.state.ab_repeat.clear();
                 self.state.playing = false;
@@ -1213,7 +1572,9 @@ impl Engine {
             PlayerCommand::TogglePause | PlayerCommand::SetPaused(_) => {
                 // Handled by the active/idle loops.
             }
-            PlayerCommand::SeekMs(_) | PlayerCommand::SetAbRepeat { .. } => {}
+            PlayerCommand::SeekMs(_)
+            | PlayerCommand::SeekMsGuarded { .. }
+            | PlayerCommand::SetAbRepeat { .. } => {}
             PlayerCommand::Transfer { label, uri, tracks, index, position_ms, paused } => {
                 if tracks.is_empty() {
                     return false;
@@ -1225,8 +1586,9 @@ impl Engine {
                 self.state.format_label.clear();
                 self.state.stream_format = None;
                 self.state.sample_rate = 0;
+                let played = self.queue.take_earlier();
                 self.apply_meta_command(PlayerCommand::Restore {
-                    label, uri, tracks, index, position_ms, volume: self.state.volume,
+                    label, uri, tracks, index, position_ms, volume: self.state.volume, played,
                 });
                 self.pending = if paused { None } else { self.queue.current_track() };
                 if !paused {
@@ -1243,17 +1605,26 @@ impl Engine {
                 index,
                 position_ms,
                 volume,
+                played,
             } => {
                 self.sessions.reset_return_points();
                 self.queue.set_context(label, uri, tracks, index);
-                self.queue.up_next.clear();
+                if let Some(played) = played {
+                    self.queue.resume_after(played);
+                }
+                if !self.queue.keep_queue {
+                    self.queue.up_next.clear();
+                }
                 self.autoplay = None;
                 self.autoplay_suppress = None;
+                self.smart_shuffle = None;
+                self.smart_suppress = None;
                 self.auto_skips = 0;
                 self.pending_auto = false;
                 self.state.volume = volume.clamp(0.0, 1.5);
                 self.state.position_ms = position_ms;
                 self.state.now_playing = self.queue.current_track();
+                self.maybe_prefetch_smart_shuffle();
                 self.state.from_context = true;
                 self.state.duration_ms = self.state.now_playing.as_ref().map_or(0, |t| {
                     let full = if t.duration_ms == 0 { self.player.as_ref().map_or(0, |p| p.total_ms()) } else { t.duration_ms };
@@ -1262,6 +1633,7 @@ impl Engine {
                 self.state.ab_repeat_available = false;
                 self.state.ab_repeat.clear();
                 self.refresh_duration();
+                self.pitch_track_started = false;
                 self.state.playback_generation = self.state.playback_generation.wrapping_add(1);
                 self.pending_seek = (position_ms > 0).then_some(position_ms);
                 self.sync_queue_state();
@@ -1272,6 +1644,10 @@ impl Engine {
     }
 
     pub(crate) fn play_audio(&mut self, track: Track, format: u32, mut audio: DecodedAudio) {
+        self.keep_player_for_crossfade = false;
+        if self.player.is_some() {
+            self.fade_player();
+        }
         // Level DJ narration before master volume, outside music EQ/effects.
         level_narration(&mut audio.samples);
         let output = AudioOutput::play_owned(audio.samples, audio.sample_rate, audio.channels,
@@ -1281,17 +1657,21 @@ impl Engine {
 
     pub(crate) fn run_active(&mut self, mut duration_ms: u64) {
         let mut warmed = false;
+        let mut next_cmd: Option<PlayerCommand> = None;
         loop {
             // Drain pending commands.
             loop {
-                let cmd = match self.rx.try_recv() {
-                    Ok(cmd) => cmd,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        self.stop_preview();
-                        self.fade_player();
-                        return;
-                    }
+                let cmd = match next_cmd.take() {
+                    Some(cmd) => cmd,
+                    None => match self.rx.try_recv() {
+                        Ok(cmd) => cmd,
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            self.stop_preview();
+                            self.fade_player();
+                            return;
+                        }
+                    },
                 };
                 self.before_command(&cmd);
                 if self.follow_blend() {
@@ -1349,7 +1729,9 @@ impl Engine {
                             }
                         }
                     }
-                    PlayerCommand::SeekMs(ms) => {
+                    PlayerCommand::SeekMsGuarded { generation, .. }
+                        if generation != self.state.playback_generation => {}
+                    PlayerCommand::SeekMs(ms) | PlayerCommand::SeekMsGuarded { ms, .. } => {
                         let target = self.state.ab_repeat.seek_target(ms.min(self.state.duration_ms).min(duration_ms));
                         if !self.sleep_at_end && self.sessions.once.is_none() && target == self.state.duration_ms
                             && target < duration_ms && self.state.ab_repeat == AbRepeat::Off {
@@ -1376,6 +1758,7 @@ impl Engine {
                     }
                     PlayerCommand::Stop => {
                         self.stop_requested = true;
+                        self.pitch_track_started = false;
                         self.autoplay = None;
                         self.state.playing = false;
                         self.state.paused = false;
@@ -1393,7 +1776,11 @@ impl Engine {
                     }
                     PlayerCommand::Next => {
                         if self.apply_meta_command(PlayerCommand::Next) {
-                            self.fade_player();
+                            if self.can_manual_crossfade() {
+                                self.prepare_manual_crossfade();
+                            } else {
+                                self.fade_player();
+                            }
                             return;
                         } else if self.next_from_autoplay() {
                             return;
@@ -1410,7 +1797,7 @@ impl Engine {
                             .as_ref()
                             .map(|p| p.position_ms())
                             .unwrap_or(0);
-                        if pos > 3000 {
+                        if pos > 3000 && !self.queue.leaves_resumed() {
                             if let Some(player) = self.player.as_ref() {
                                 let _ = player.seek_ms(0);
                             }
@@ -1422,7 +1809,11 @@ impl Engine {
                             self.pending_seek = None;
                             self.auto_skips = 0;
                             self.pending_auto = false;
-                            self.fade_player();
+                            if self.can_manual_crossfade() {
+                                self.prepare_manual_crossfade();
+                            } else {
+                                self.fade_player();
+                            }
                             return;
                         } else {
                             if let Some(player) = self.player.as_ref() {
@@ -1433,9 +1824,19 @@ impl Engine {
                         }
                     }
                     other => {
+                        let allow_crossfade = matches!(
+                            &other,
+                            PlayerCommand::PlayContext { .. }
+                                | PlayerCommand::PlayTrack(_)
+                                | PlayerCommand::PlayUpcoming(_)
+                        );
                         let changes_track = self.apply_meta_command(other);
                         if changes_track {
-                            self.fade_player();
+                            if allow_crossfade && self.can_manual_crossfade() {
+                                self.prepare_manual_crossfade();
+                            } else {
+                                self.fade_player();
+                            }
                             return;
                         }
                     }
@@ -1451,6 +1852,8 @@ impl Engine {
             }
             self.absorb_autoplay();
             self.maybe_prefetch_autoplay();
+            self.absorb_smart_shuffle();
+            self.maybe_prefetch_smart_shuffle();
             let Some(player) = self.player.as_ref() else {
                 return;
             };
@@ -1536,7 +1939,7 @@ impl Engine {
                 }
                 // Repeat-one restarts in place.
                 if self.queue.auto_advance && self.queue.repeat == RepeatMode::Track
-                    && !self.state.now_playing.as_ref().is_some_and(|t| self.queue.listening.is_snoozed(&t.uri)) {
+                    && !self.state.now_playing.as_ref().is_some_and(|t| self.queue.is_blocked(t)) {
                     let _ = player.seek_ms(0);
                     player.resume();
                     self.state.position_ms = 0;
@@ -1574,9 +1977,11 @@ impl Engine {
                             return;
                         }
                         if self.queue.append_autoplay(tracks) > 0 {
+                            self.queue.reorder_autoplay();
                             if let Some(t) = self.queue.next_track(true) {
                                 self.sync_queue_state();
                                 self.pending = Some(t);
+                                self.pending_seek = None;
                                 self.pending_auto = true;
                                 return;
                             }
@@ -1596,17 +2001,20 @@ impl Engine {
                 if let Some(t) = next {
                     self.sync_queue_state();
                     self.pending = Some(t);
+                    self.pending_seek = None;
                     self.pending_auto = true;
                 }
                 self.player = None;
                 return;
             }
             let mut changed = self.state.position_ms != pos;
+            let mut duration_changed = false;
             self.state.position_ms = pos;
             // If the next file was unavailable at the handover, the outgoing song continues.
             if pos > self.state.duration_ms && self.state.duration_ms < duration_ms {
                 self.state.duration_ms = duration_ms;
                 changed = true;
+                duration_changed = true;
             } else if pos < self.state.duration_ms && self.state.duration_ms == duration_ms
                 && !self.sleep_at_end && !self.queue.blends.is_empty()
                 && self.state.ab_repeat == AbRepeat::Off && self.sessions.once.is_none()
@@ -1615,6 +2023,7 @@ impl Engine {
                     if pos <= b.leave_ms && b.leave_ms < duration_ms {
                         self.state.duration_ms = b.leave_ms.max(1);
                         changed = true;
+                        duration_changed = true;
                     }
                 }
             }
@@ -1629,10 +2038,29 @@ impl Engine {
                 warmed = true;
                 self.prefetch_next();
             }
-            if changed {
+            if duration_changed {
                 self.publish();
+            } else if changed {
+                self.publish_quiet();
             }
-            std::thread::sleep(Duration::from_millis(25));
+            match self.rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(cmd) => next_cmd = Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.stop_preview();
+                    self.fade_player();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn clear_missing_output(&mut self) {
+        if let Some(ref wanted) = self.output {
+            let exists = Player::outputs().iter().any(|(id, _)| id == wanted);
+            if !exists {
+                self.output = None;
+            }
         }
     }
 
@@ -1640,6 +2068,7 @@ impl Engine {
     /// or reconfigured, while refusing to loop on a device that keeps vanishing.
     pub(crate) fn reopen_output(&mut self, position_ms: u64) {
         self.reopening_output = true;
+        self.clear_missing_output();
         if self.pause_on_disconnect {
             self.park_output(position_ms);
             return;
@@ -1657,9 +2086,15 @@ impl Engine {
             self.fail("Audio output error: the output device keeps disconnecting".into());
             return;
         }
-        // Mostly it was a restart, which takes the server a moment.
+        // First disconnect (e.g. Bluetooth turned off) switches over almost immediately;
+        // only back off if the output keeps vanishing repeatedly.
         if !cfg!(test) {
-            std::thread::sleep(Duration::from_secs(1));
+            let wait_ms = match self.device_losses.len() {
+                1 => 60,
+                2 => 250,
+                _ => 750,
+            };
+            std::thread::sleep(Duration::from_millis(wait_ms));
         }
         self.pending = self.state.now_playing.clone();
         self.pending_auto = false;
@@ -1669,7 +2104,9 @@ impl Engine {
         loop {
             // Wait for work while idle.
             if self.player.is_none() && self.pending.is_none() {
-                let command = if self.preview_tick() {
+                self.absorb_autoplay();
+                self.absorb_smart_shuffle();
+                let command = if self.preview_tick() || self.smart_shuffle.is_some() || self.autoplay.is_some() {
                     match self.rx.recv_timeout(Duration::from_millis(20)) {
                         Ok(cmd) => cmd,
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1681,7 +2118,9 @@ impl Engine {
                 };
                 self.before_command(&command);
                 match command {
-                    PlayerCommand::TogglePause => {
+                    PlayerCommand::TogglePause | PlayerCommand::SetPaused(false) => {
+                        self.device_losses.clear();
+                        self.clear_missing_output();
                         if let Some(track) = self.state.now_playing.clone() {
                             self.pending = Some(track);
                         } else if let Some(track) = self.queue.current_track() {
@@ -1691,13 +2130,20 @@ impl Engine {
                         self.pending_auto = false;
                         continue;
                     }
-                    PlayerCommand::SeekMs(ms) if self.state.paused => {
+                    PlayerCommand::SeekMsGuarded { generation, .. }
+                        if generation != self.state.playback_generation =>
+                    {
+                        continue;
+                    }
+                    PlayerCommand::SeekMs(ms) | PlayerCommand::SeekMsGuarded { ms, .. }
+                        if self.state.paused =>
+                    {
                         self.state.position_ms = ms.min(self.state.duration_ms);
                         self.pending_seek = Some(self.state.position_ms);
                         self.publish();
                         continue;
                     }
-                    PlayerCommand::SeekMs(ms) => {
+                    PlayerCommand::SeekMs(ms) | PlayerCommand::SeekMsGuarded { ms, .. } => {
                         // If a track is loaded but currently idle (e.g. finished),
                         // restart it from the requested position.
                         if let Some(track) = self.state.now_playing.clone() {

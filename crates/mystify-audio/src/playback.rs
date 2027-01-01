@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const FADE_SECS: f32 = 0.12;
+const FAST_FADE_SECS: f32 = 0.02;
 
 // A missing explicit endpoint must never quietly start playing through
 // the default speakers when the listener has enabled protection.
@@ -33,7 +34,9 @@ mod mmcss {
     extern "system" {
         fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> *mut c_void;
         fn AvSetMmThreadPriority(handle: *mut c_void, priority: i32) -> i32;
+        fn AvRevertMmThreadCharacteristics(handle: *mut c_void) -> i32;
     }
+    #[cfg(not(test))]
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentThread() -> *mut c_void;
@@ -82,15 +85,43 @@ mod mmcss {
         }
     }
 
+    impl Drop for Boost {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    AvRevertMmThreadCharacteristics(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    pub struct WorkerBoost(*mut c_void);
+
+    #[cfg(not(test))]
+    impl Drop for WorkerBoost {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    AvRevertMmThreadCharacteristics(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
     /// Decode/resample worker: keep it ahead of ordinary background load. Its
-    /// MMCSS registration lasts for the worker thread's lifetime.
-    pub fn boost_stream_worker() {
+    /// MMCSS registration lasts for the returned guard's lifetime.
+    #[cfg(not(test))]
+    pub fn boost_stream_worker() -> WorkerBoost {
         let handle = register(&AUDIO);
         if handle.is_null() {
             unsafe { SetThreadPriority(GetCurrentThread(), 2); } // THREAD_PRIORITY_HIGHEST
         } else {
             unsafe { AvSetMmThreadPriority(handle, 2); }
         }
+        WorkerBoost(handle)
     }
 }
 
@@ -147,6 +178,7 @@ struct FullInner {
     src_rate: u32,
     position: Arc<AtomicU64>,
     playing: Arc<AtomicBool>,
+    fast_fade: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     volume: Arc<AtomicU32>,
     gain: Arc<AtomicU32>,
@@ -333,6 +365,10 @@ struct Next {
     wait_for_input: bool,
     /// Keep both clocks advancing while "No transition" is still a draft.
     bypassed: bool,
+    /// Starts mixing as soon as the incoming decoder has buffered, ignoring `leave`.
+    immediate: bool,
+    /// Increments `handovers` when playback enters this song (false for manual skips).
+    notify_handover: bool,
 }
 
 /// What the callback plays.
@@ -366,12 +402,17 @@ impl Mix {
         }
     }
     fn position(&self) -> u64 {
+        if self.next.as_ref().is_some_and(|n| n.immediate && n.at == 0) {
+            return 0;
+        }
         self.shown().queue.lock().map_or(0, |q| q.tempo.position(q.played) as u64)
     }
     fn is_over(&self) -> bool {
-        // A song that follows without a pause takes over with the next buffer.
+        // A song that follows without a pause or starts an immediate skip crossfade
+        // takes over with the next buffer.
         let followed = self.next.as_ref().is_some_and(|next| {
-            next.blend.is_gapless() && next.song.queue.lock().is_ok_and(|q| q.error.is_none())
+            (next.blend.is_gapless() || next.immediate)
+                && next.song.queue.lock().is_ok_and(|q| q.error.is_none())
         });
         !self.is_mixing() && !followed && self.song.queue.lock().is_ok_and(|q| q.eof && q.samples.is_empty())
     }
@@ -398,8 +439,19 @@ impl Mix {
                 if next.at == 0 && next.wait_for_input && past >= 0. && !n.is_ready() {
                     break;
                 }
+                if next.immediate && next.at == 0 && q.eof && q.samples.is_empty() {
+                    if !n.is_ready() {
+                        break;
+                    }
+                    drop((q, n));
+                    if let Some(next) = self.next.take() {
+                        std::mem::replace(&mut self.song, next.song).stop();
+                    }
+                    continue;
+                }
+                let start_now = next.immediate && n.is_ready();
                 // After a seek to somewhere behind it, the chance is gone.
-                if next.at > 0 || (0. ..2.).contains(&past) && n.is_ready() {
+                if next.at > 0 || start_now || (0. ..2.).contains(&past) && n.is_ready() {
                     if next.at == 0 {
                         blender.begin();
                     }
@@ -426,7 +478,9 @@ impl Mix {
                         }
                         next.at += 1;
                     }
-                    self.handovers += (before == 0 && next.at > 0) as u64;
+                    if next.notify_handover && before == 0 && next.at > 0 {
+                        self.handovers += 1;
+                    }
                     done += (next.at - before) as usize * channels;
                     if next.at == before {
                         break;
@@ -440,7 +494,7 @@ impl Mix {
                     }
                     continue;
                 }
-                if past < 0. {
+                if past < 0. && !next.immediate {
                     count = q.tempo.frames_until(q.played, next.leave as f64, count / channels) * channels;
                 }
             }
@@ -463,7 +517,7 @@ impl Mix {
     /// Goes on with the shown song at another place. That ends a blend, and one to come stays.
     fn seek(&mut self, target: u64) -> Result<(), String> {
         self.cuts += 1;
-        if let Some(next) = self.next.take_if(|next| next.at > 0) {
+        if let Some(next) = self.next.take_if(|next| next.at > 0 || next.immediate) {
             std::mem::replace(&mut self.song, next.song).stop();
         }
         let mut q = self.song.queue.lock().map_err(|_| "audio queue unavailable")?;
@@ -479,6 +533,7 @@ struct StreamShared {
     handovers: AtomicU64,
     mixing: AtomicBool,
     playing: AtomicBool,
+    fast_fade: AtomicBool,
     finished: AtomicBool,
     volume: AtomicU32,
     gain: AtomicU32,
@@ -510,7 +565,7 @@ fn run_stream_producer(
     out_channels: u16,
 ) {
     #[cfg(all(target_os = "windows", not(test)))]
-    mmcss::boost_stream_worker();
+    let _mmcss = mmcss::boost_stream_worker();
     let src_rate = reader.rate as u64;
     let src_ch = reader.channels;
     let dst_ch = out_channels as usize;
@@ -689,6 +744,17 @@ enum Stream {
         _stream: cpal::Stream,
         _device: cpal::Device,
     },
+}
+
+impl Stream {
+    /// A sound server stream is corked while the music is paused, so the device can sleep.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn set_paused(&self, paused: bool) {
+        #[cfg(target_os = "linux")]
+        if let Self::Server(stream) = self {
+            stream.set_paused(paused);
+        }
+    }
 }
 
 // Only a sound server resamples for us and wants to know what plays.
@@ -927,16 +993,19 @@ impl Player {
         let ratio = src_rate as f64 / out_rate as f64;
         let position = Arc::new(AtomicU64::new(0));
         let playing = Arc::new(AtomicBool::new(true));
+        let fast_fade = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let volume = Arc::new(AtomicU32::new(initial_volume.clamp(0., 1.5).to_bits()));
         let gain = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let pos = position.clone();
         let plying = playing.clone();
+        let fast_f = fast_fade.clone();
         let fin = finished.clone();
         let vol = volume.clone();
         let gain_state = gain.clone();
         let eq_rt = eq;
         let fade_step = 1.0 / (FADE_SECS * out_rate.max(1) as f32).max(1.0);
+        let fast_fade_step = 1.0 / (FAST_FADE_SECS * out_rate.max(1) as f32).max(1.0);
         let mut fx = EqRuntime::new(eq_rt, out_rate as f32, out_channels as usize);
         let mut level = initial_volume.clamp(0., 1.5);
         let mut splice = Splice::new(out_channels as usize, out_rate);
@@ -946,6 +1015,7 @@ impl Player {
             let frames = output.len() / out_channels as usize;
             let out_ch = out_channels as usize;
             let playing_now = plying.load(Ordering::Relaxed);
+            let down_step = if !playing_now && fast_f.load(Ordering::Relaxed) { fast_fade_step } else { fade_step };
             let mut fade = f32::from_bits(gain_state.load(Ordering::Relaxed));
             let volume = f32::from_bits(vol.load(Ordering::Relaxed));
             if !playing_now && fade <= 0.0001 {
@@ -965,7 +1035,7 @@ impl Player {
                 if fade < target {
                     fade = (fade + fade_step).min(target);
                 } else if fade > target {
-                    fade = (fade - fade_step).max(target);
+                    fade = (fade - down_step).max(target);
                 }
                 if frame >= total_out_frames {
                     fin.store(true, Ordering::Relaxed);
@@ -1009,6 +1079,7 @@ impl Player {
                 src_rate,
                 position,
                 playing,
+                fast_fade,
                 finished,
                 volume,
                 gain,
@@ -1093,6 +1164,7 @@ impl Player {
             handovers: AtomicU64::new(0),
             mixing: AtomicBool::new(false),
             playing: AtomicBool::new(playing),
+            fast_fade: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             volume: AtomicU32::new(initial_volume.clamp(0., 1.5).to_bits()),
             gain: AtomicU32::new(0.0f32.to_bits()),
@@ -1100,6 +1172,7 @@ impl Player {
         });
         let sh = shared.clone();
         let fade_step = 1.0 / (FADE_SECS * out_rate.max(1) as f32).max(1.0);
+        let fast_fade_step = 1.0 / (FAST_FADE_SECS * out_rate.max(1) as f32).max(1.0);
         let eq_rt = shared.eq.clone();
         let level_eq = eq_rt.clone();
         let mut fx = EqRuntime::new(eq_rt, out_rate as f32, out_ch);
@@ -1113,6 +1186,7 @@ impl Player {
             fx.begin_buffer();
             let frames = output.len() / out_ch;
             let playing_now = sh.playing.load(Ordering::Relaxed);
+            let step = if !playing_now && sh.fast_fade.load(Ordering::Relaxed) { fast_fade_step } else { fade_step };
             let mut fade = f32::from_bits(sh.gain.load(Ordering::Relaxed));
             let volume = f32::from_bits(sh.volume.load(Ordering::Relaxed));
             if !playing_now && fade <= 0.0001 {
@@ -1125,7 +1199,7 @@ impl Player {
             let wanted = if playing_now {
                 frames
             } else {
-                frames.min((fade / fade_step).ceil() as usize)
+                frames.min((fade / step).ceil() as usize)
             };
             let Ok(mut mix) = sh.mix.lock() else {
                 output.fill(0.);
@@ -1150,7 +1224,7 @@ impl Player {
                 fade = if playing_now {
                     (fade + fade_step).min(target)
                 } else {
-                    (fade - fade_step).max(target)
+                    (fade - step).max(target)
                 };
                 level += (volume - level).clamp(-fade_step, fade_step);
                 fx.process_frame(frame, crate::eq::perceptual_volume(level) * fade);
@@ -1167,6 +1241,9 @@ impl Player {
             fx.limit_buffer(output, out_ch);
             sh.gain.store(fade.to_bits(), Ordering::Relaxed);
         })?;
+        if !playing {
+            stream.set_paused(true);
+        }
         thread::spawn(move || run_stream_producer(reader, song, out_rate, out_channels));
         Ok(Self {
             inner: PlayerInner::Stream(StreamInner {
@@ -1205,7 +1282,17 @@ impl Player {
         // slow tempos can be requested later without reserving 35s for every pair.
         let reserve = (u64::from(s.out_rate) * 16).max(frames(u64::from(blend.loop_ms)) + 1);
         let phrase = (length > 0).then(|| Phrase::new(s.out_rate, channels, length.min(reserve)));
-        let next = Next { song: song.clone(), blend, leave: frames(blend.leave_ms), length, at: 0, wait_for_input: false, bypassed: false };
+        let next = Next {
+            song: song.clone(),
+            blend,
+            leave: frames(blend.leave_ms),
+            length,
+            at: 0,
+            wait_for_input: false,
+            bypassed: false,
+            immediate: false,
+            notify_handover: true,
+        };
         let Ok(mut mix) = s.shared.mix.lock() else { return false };
         if mix.is_mixing() {
             return false;
@@ -1222,6 +1309,81 @@ impl Player {
         let out_rate = s.out_rate;
         thread::spawn(move || run_stream_producer(reader, song, out_rate, channels as u16));
         true
+    }
+
+    /// Immediately crossfades the currently playing song into `reader` on the same stream.
+    /// Returns `Err(reader)` when this output cannot host an immediate crossfade.
+    pub fn crossfade_now(
+        &self,
+        reader: StreamDecoder,
+        duration_ms: u64,
+        length_ms: u64,
+    ) -> Result<(), StreamDecoder> {
+        let PlayerInner::Stream(s) = &self.inner else {
+            return Err(reader);
+        };
+        if self.is_lost() || length_ms == 0 || reader.rate > s.out_rate * 5 / 4 {
+            return Err(reader);
+        }
+        let duration_ms = if duration_ms == 0 {
+            reader.duration_ms
+        } else {
+            duration_ms
+        };
+        let fade_ms = if duration_ms > 0 {
+            length_ms.min(duration_ms / 2).max(1)
+        } else {
+            length_ms
+        };
+        let out_rate = s.out_rate;
+        let length = (fade_ms * u64::from(out_rate) / 1000).max(1);
+        let Ok(mut mix) = s.shared.mix.lock() else {
+            return Err(reader);
+        };
+        let channels = mix.channels;
+        if let Some(prev) = mix.next.take() {
+            if prev.at > 0 || prev.immediate {
+                std::mem::replace(&mut mix.song, prev.song).stop();
+            } else {
+                prev.song.stop();
+            }
+        }
+        if let Ok(mut q) = mix.song.queue.lock() {
+            q.phrase = None;
+        }
+        let song = Arc::new(Song::new(out_rate, channels, duration_ms, reader.loudness));
+        if let Ok(mut q) = song.queue.lock() {
+            q.tempo = Tempo::normal(0);
+            q.generation = 1;
+        }
+        let blend = Blend {
+            leave_ms: 0,
+            enter_ms: 0,
+            length_ms: fade_ms,
+            speed: 1.,
+            volume: crate::mix::VolumeBlend::Smooth,
+            ..Default::default()
+        };
+        mix.next = Some(Next {
+            song: song.clone(),
+            blend,
+            leave: 0,
+            length,
+            at: 0,
+            wait_for_input: false,
+            bypassed: false,
+            immediate: true,
+            notify_handover: false,
+        });
+        mix.edits += 1;
+        s.shared.position_out.store(0, Ordering::Release);
+        s.shared.finished.store(false, Ordering::Relaxed);
+        s.shared.playing.store(true, Ordering::Relaxed);
+        s.shared.mixing.store(true, Ordering::Release);
+        drop(mix);
+        self.stream().set_paused(false);
+        thread::spawn(move || run_stream_producer(reader, song, out_rate, channels as u16));
+        Ok(())
     }
 
     /// Whether a cued blend can start even when it has no lead-in.
@@ -1435,19 +1597,32 @@ impl Player {
         }
     }
 
+    fn stream(&self) -> &Stream {
+        let (PlayerInner::Full(FullInner { stream, .. }) | PlayerInner::Stream(StreamInner { stream, .. })) = &self.inner;
+        stream
+    }
+
     pub fn toggle_pause(&self) -> bool {
-        match &self.inner {
+        let now = match &self.inner {
             PlayerInner::Full(f) => {
                 let now = !f.playing.load(Ordering::Relaxed);
+                if now {
+                    f.fast_fade.store(false, Ordering::Relaxed);
+                }
                 f.playing.store(now, Ordering::Relaxed);
                 now
             }
             PlayerInner::Stream(s) => {
                 let now = !s.shared.playing.load(Ordering::Relaxed);
+                if now {
+                    s.shared.fast_fade.store(false, Ordering::Relaxed);
+                }
                 s.shared.playing.store(now, Ordering::Relaxed);
                 now
             }
-        }
+        };
+        self.stream().set_paused(!now);
+        now
     }
 
     pub fn pause(&self) {
@@ -1455,13 +1630,30 @@ impl Player {
             PlayerInner::Full(f) => f.playing.store(false, Ordering::Relaxed),
             PlayerInner::Stream(s) => s.shared.playing.store(false, Ordering::Relaxed),
         }
+        self.stream().set_paused(true);
     }
 
     pub fn resume(&self) {
         match &self.inner {
-            PlayerInner::Full(f) => f.playing.store(true, Ordering::Relaxed),
-            PlayerInner::Stream(s) => s.shared.playing.store(true, Ordering::Relaxed),
+            PlayerInner::Full(f) => {
+                f.fast_fade.store(false, Ordering::Relaxed);
+                f.playing.store(true, Ordering::Relaxed);
+            }
+            PlayerInner::Stream(s) => {
+                s.shared.fast_fade.store(false, Ordering::Relaxed);
+                s.shared.playing.store(true, Ordering::Relaxed);
+            }
         }
+        self.stream().set_paused(false);
+    }
+
+    /// Fades out quickly (~20 ms) when switching directly to another track.
+    pub fn fade_out_fast(&self, wait: Duration) {
+        match &self.inner {
+            PlayerInner::Full(f) => f.fast_fade.store(true, Ordering::Relaxed),
+            PlayerInner::Stream(s) => s.shared.fast_fade.store(true, Ordering::Relaxed),
+        }
+        self.fade_out(wait);
     }
 
     /// Fades the current output to silence without cutting the waveform, then
@@ -1857,7 +2049,17 @@ mod blends {
         out
     }
     fn next(song: Arc<Song>, blend: Blend) -> Next {
-        Next { song, blend, leave: 44_100, length: 22_050, at: 0, wait_for_input: false, bypassed: false }
+        Next {
+            song,
+            blend,
+            leave: 44_100,
+            length: 22_050,
+            at: 0,
+            wait_for_input: false,
+            bypassed: false,
+            immediate: false,
+            notify_handover: true,
+        }
     }
 
     #[test]
@@ -1965,6 +2167,52 @@ mod blends {
         mix.next = Some(next(Arc::new(Song::new(RATE, 1, 4000, None)), blend(VolumeBlend::Smooth)));
         play(&mut mix, &mut blender, 30_000);
         assert!(!mix.is_mixing() && mix.handovers == 0 && mix.position() == 70_000);
+    }
+
+    #[test]
+    fn manual_crossfade_starts_immediately_and_survives_double_skip() {
+        let tone = |val: f32| wav(RATE, 1, (0..RATE * 2).map(move |_| val));
+        let player = Player::play_decoder(
+            tone(1.0),
+            2000,
+            None,
+            Arc::new(EqShared::new()),
+            1.0,
+            "manual-skip-test",
+        )
+        .unwrap();
+        let PlayerInner::Stream(s) = &player.inner else { panic!("expected stream player") };
+        wait("first song ready", || s.shared.mix.lock().unwrap().song.queue.lock().unwrap().is_ready());
+        assert!(player.crossfade_now(tone(0.5), 2000, 500).is_ok());
+        assert!(player.is_mixing());
+        assert_eq!(player.position_ms(), 0);
+        // Rapid second skip before/during the first crossfade.
+        assert!(player.crossfade_now(tone(0.25), 2000, 500).is_ok());
+        assert!(player.is_mixing());
+        // Seeking during an immediate crossfade targets the new song.
+        player.seek_ms(100).unwrap();
+        assert!(!player.is_mixing());
+        assert_eq!(player.position_ms(), 100);
+    }
+
+    #[test]
+    fn fade_out_fast_reaches_silence_quickly() {
+        let tone = wav(RATE, 1, (0..RATE * 2).map(|_| 0.8));
+        let player = Player::play_decoder(
+            tone,
+            2000,
+            None,
+            Arc::new(EqShared::new()),
+            1.0,
+            "fast-fade-test",
+        )
+        .unwrap();
+        let PlayerInner::Stream(s) = &player.inner else { panic!("expected stream player") };
+        wait("song ready", || s.shared.mix.lock().unwrap().song.queue.lock().unwrap().is_ready());
+        wait("gain risen", || f32::from_bits(s.shared.gain.load(Ordering::Relaxed)) > 0.2);
+        player.fade_out_fast(Duration::from_millis(80));
+        let final_gain = f32::from_bits(s.shared.gain.load(Ordering::Relaxed));
+        assert!(final_gain <= 0.001, "expected fast fade to reach silence, got {final_gain}");
     }
 }
 

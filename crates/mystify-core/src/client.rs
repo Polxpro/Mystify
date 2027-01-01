@@ -9,6 +9,14 @@ pub const SPOTIFY_DESKTOP_VERSION: &str = mystify_proto::DESKTOP_VERSION;
 pub const SPOTIFY_USER_AGENT: &str = SPOTIFY_UA;
 
 static ACCEPT_LANGUAGE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Shared cooldown deadline (Unix ms) for non-PlayPlay requests after an HTTP 429.
+static RATE_LIMIT_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 /// Sets the `Accept-Language` sent to Spotify, so its labels come back in the UI's language.
 pub fn set_accept_language(value: Option<String>) {
@@ -72,14 +80,30 @@ impl ApiClient {
         F: Fn(&str) -> reqwest::RequestBuilder,
     {
         let token = self.bearer().await?;
-        let resp = build(&token).send().await?;
-        if resp.status().as_u16() == 401 {
+        let mut resp = build(&token).send().await?;
+        let status = resp.status().as_u16();
+        if status == 401 {
             if let Some(session) = &self.session {
                 if let Ok(new_token) = session.refresh_after_unauthorized(&token).await {
                     if new_token != token {
                         return Ok(build(&new_token).send().await?);
                     }
                 }
+            }
+        } else if status == 429 && !resp.url().path().contains("/playplay/") {
+            for attempt in 0..2u32 {
+                if resp.status().as_u16() != 429 {
+                    break;
+                }
+                let default_wait = std::time::Duration::from_secs(if attempt == 0 { 2 } else { 4 });
+                let wait = parse_retry_after(&resp).unwrap_or(default_wait);
+                if wait > std::time::Duration::from_secs(15) {
+                    break;
+                }
+                let until = now_unix_ms().saturating_add(wait.as_millis() as u64);
+                RATE_LIMIT_UNTIL_MS.fetch_max(until, std::sync::atomic::Ordering::Relaxed);
+                tokio::time::sleep(wait).await;
+                resp = build(&token).send().await?;
             }
         }
         Ok(resp)
@@ -206,6 +230,72 @@ impl ApiClient {
         decode_bytes(resp).await
     }
 
+    /// Unauthenticated PUT with raw bytes and `Content-Type` (e.g. signed cloud upload URLs).
+    pub async fn put_public_bytes(
+        &self,
+        url: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), SpotifyError> {
+        let resp = self
+            .http
+            .request(Method::PUT, url)
+            .header(CONTENT_TYPE, content_type)
+            .body(body)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(SpotifyError::Status { status, body });
+        }
+        Ok(())
+    }
+
+    /// Unauthenticated GET enforcing a hard upper byte limit before buffering.
+    pub async fn get_public_bytes_limited(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, SpotifyError> {
+        let has_ua = headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
+        let mut req = self.http.request(Method::GET, url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        if !has_ua {
+            req = req.header(USER_AGENT, SPOTIFY_UA);
+        }
+        let mut resp = req.send().await?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(SpotifyError::Status {
+                status,
+                body: format!("HTTP {status}"),
+            });
+        }
+        if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+            return Err(SpotifyError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "response exceeded size limit",
+            )));
+        }
+        let mut out = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(SpotifyError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "response exceeded size limit",
+                )));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
     /// Unauthenticated GET that hands over the body as it arrives. `offset`
     /// asks for the rest of a file after an interrupted download.
     pub async fn open_public(
@@ -232,6 +322,72 @@ impl ApiClient {
         }
         Ok(resp)
     }
+
+    /// Authenticated HTTP request returning `(status, raw_bytes)` without forcing
+    /// `App-Platform: WebPlayer`. Used by `social-connect` (Spotify Jam) and
+    /// `url-dispenser` endpoints that require desktop tokens and status inspection.
+    pub async fn request_raw(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<Vec<u8>>,
+    ) -> Result<(u16, Vec<u8>), SpotifyError> {
+        let body = body.map(std::sync::Arc::new);
+        let resp = self
+            .send_auth(|token| {
+                let mut req = self
+                    .http
+                    .request(method.clone(), url)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header(ACCEPT, "application/json")
+                    .header(USER_AGENT, SPOTIFY_UA)
+                    .header("Spotify-App-Version", SPOTIFY_DESKTOP_VERSION);
+                for (k, v) in headers {
+                    req = req.header(*k, *v);
+                }
+                match &body {
+                    Some(b) => {
+                        req = req
+                            .header(CONTENT_TYPE, "application/json")
+                            .header(reqwest::header::CONTENT_LENGTH, b.len());
+                        req.body((**b).clone())
+                    }
+                    None => {
+                        if matches!(method, Method::POST | Method::PUT | Method::DELETE) {
+                            // Google's frontend in front of spclient rejects bodyless POST/PUT with 411.
+                            req = req.header(reqwest::header::CONTENT_LENGTH, 0);
+                        }
+                        req
+                    }
+                }
+            })
+            .await?;
+        let status = resp.status().as_u16();
+        let bytes = resp.bytes().await?.to_vec();
+        Ok((status, bytes))
+    }
+
+    /// Lightweight reachability check against Spotify using the configured HTTP client/proxy.
+    /// Any HTTP response proves connectivity; only transport, DNS, or timeout errors return false.
+    pub async fn probe_connectivity(&self) -> bool {
+        const PROBE_URL: &str = "https://apresolve.spotify.com/";
+        self.http
+            .request(Method::HEAD, PROBE_URL)
+            .timeout(std::time::Duration::from_secs(4))
+            .send()
+            .await
+            .is_ok()
+    }
+}
+
+fn parse_retry_after(resp: &reqwest::Response) -> Option<std::time::Duration> {
+    parse_retry_after_header(resp.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?)
+}
+
+pub(crate) fn parse_retry_after_header(raw: &str) -> Option<std::time::Duration> {
+    let secs = raw.trim().parse::<u64>().ok()?;
+    Some(std::time::Duration::from_secs(secs.clamp(1, 120)))
 }
 
 fn build_http() -> reqwest::Client {
@@ -292,5 +448,14 @@ mod tests {
         ApiClient::new("t").get_json(&url).await.unwrap();
         set_accept_language(None);
         assert!(server.join().unwrap().contains("accept-language: fr-fr,fr;q=0.9\r\n"));
+    }
+
+    #[test]
+    fn parses_retry_after_seconds_with_bounds() {
+        assert_eq!(parse_retry_after_header("0"), Some(std::time::Duration::from_secs(1)));
+        assert_eq!(parse_retry_after_header("5"), Some(std::time::Duration::from_secs(5)));
+        assert_eq!(parse_retry_after_header(" 12 "), Some(std::time::Duration::from_secs(12)));
+        assert_eq!(parse_retry_after_header("999"), Some(std::time::Duration::from_secs(120)));
+        assert_eq!(parse_retry_after_header("invalid"), None);
     }
 }

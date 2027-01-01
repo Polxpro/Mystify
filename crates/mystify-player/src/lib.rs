@@ -30,6 +30,10 @@ const MAX_AUTO_SKIPS: u8 = 8;
 const BLEND_FETCH_MS: u64 = 20_000;
 const BLEND_OPEN_MS: u64 = 8_000;
 
+/// Audio around the overlap included when listening to a transition in the editor.
+pub const MIX_PREVIEW_LEAD_MS: u64 = 3_000;
+pub const MIX_PREVIEW_TAIL_MS: u64 = 1_500;
+
 /// What mixers show next to the volume of the stream.
 fn stream_title(track: &Track) -> String {
     match track.artist_names.as_str() {
@@ -42,11 +46,16 @@ fn license_restricted(err: &SpotifyError) -> bool {
     matches!(err, SpotifyError::Status { status, .. } if *status == 403)
 }
 
-/// Typical tracks are decoded from memory so disk contention cannot stall the
-/// playback worker; long files above the limit stay file-backed.
-const CACHE_MEMORY_LIMIT: u64 = 64 * 1024 * 1024;
+/// Only small tracks are buffered completely in RAM. Larger tracks (all Ogg
+/// 320 kbps and Lossless FLAC files) stream directly from the OS-cached file
+/// so playback and crossfade pre-opening do not hold 20-45 MB copies in heap.
+const CACHE_MEMORY_LIMIT: u64 = 2 * 1024 * 1024;
 
-fn cached_decoder(uri: &str, mut file: std::fs::File) -> Result<StreamDecoder, String> {
+fn cached_decoder(
+    uri: &str,
+    mut file: std::fs::File,
+    reopen: impl FnOnce() -> Option<std::fs::File>,
+) -> Result<StreamDecoder, String> {
     use std::io::{Read, Seek, SeekFrom};
     let len = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
     if len <= CACHE_MEMORY_LIMIT {
@@ -61,7 +70,14 @@ fn cached_decoder(uri: &str, mut file: std::fs::File) -> Result<StreamDecoder, S
             return Err("audio cache seek failed".into());
         }
     }
-    StreamDecoder::cached(file)
+    let mut decoder = StreamDecoder::cached(file)?;
+    decoder.loudness = decoder.loudness.or_else(|| {
+        measured(uri, || {
+            let fresh = reopen().ok_or_else(|| "audio cache reopen failed".to_string())?;
+            StreamDecoder::cached(fresh)
+        })
+    });
+    Ok(decoder)
 }
 
 fn local_decoder(uri: &str, path: &std::path::Path) -> Result<StreamDecoder, String> {
@@ -112,8 +128,10 @@ async fn resolve_track_uri(sp: &SpClient, uri: &str) -> String {
 }
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub(crate) type PlayerWaker = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RepeatMode {
@@ -128,6 +146,8 @@ pub enum UpcomingSource {
     UserQueue(usize),
     /// Index in the active playback context.
     Context(usize),
+    /// Index in `QueueModel::smart_tracks`, interleaved into shuffled context playback.
+    SmartShuffle(usize),
     /// Index in the autoplay continuation appended after the context.
     Autoplay(usize),
 }
@@ -156,7 +176,8 @@ pub struct PlayerState {
     pub mixing: bool,
     /// Once the bar shows B, A is still audible and its transition is editable.
     pub mixing_from: Option<(String, Blend)>,
-    /// Progress of a temporary editor audition, independent of the queue and seek bar.
+    /// Editor audition in overlap lengths, independent of the queue and seek bar.
+    /// The lead-in is negative, the overlap runs from 0 to 1, and the tail exceeds 1.
     pub mix_preview: Option<f32>,
     pub position_ms: u64,
     /// Changes on every track start, even for two occurrences of the same URI.
@@ -270,20 +291,28 @@ pub enum PlayerCommand {
     EndClips,
     SetShuffleMode(ShuffleMode),
     SetSmartCrossfade(bool),
+    SetManualCrossfade(bool),
     SetPauseOnDisconnect(bool),
+    SetKeepQueue(bool),
     /// Temporary multiplier, independent of the user's saved volume.
     SetSleepGain(f32),
     /// Let the current song play to its natural end without a handover.
     SleepAtEnd(bool),
     /// Track URI to expiration in Unix seconds.
     SetSnoozes(HashMap<String, u64>),
+    /// Playlist URI to hidden track URIs. Also suppresses queued copies while that context plays.
+    SetHiddenTracks(HashMap<String, HashSet<String>>),
     /// Most recent first.
     SetRecentTracks(Vec<String>),
+    /// Whether local recency tracking (used by Fresh shuffle) is enabled.
+    SetLocalHistory(bool),
     /// Index from UpcomingSource::UserQueue, including hidden entries.
     RemoveQueued(usize),
     Undo,
     ResumeSession(usize),
     SetSessionFile(Option<std::path::PathBuf>),
+    /// Songs played before a restart, the latest first, once more is known about them.
+    SetEarlier(Vec<Track>),
     ClearSessions,
     Prefetch(String),
     TogglePause,
@@ -297,8 +326,13 @@ pub enum PlayerCommand {
         paused: bool,
     },
     Next,
+    /// Keep the queue active while a receiver handles audio output.
+    SetCastOutput(bool),
+    /// A DLNA receiver finished this occurrence of the song. Keep local output parked.
+    CastFinished { generation: u64 },
     Previous,
     SeekMs(u64),
+    SeekMsGuarded { generation: u64, ms: u64 },
     SetAbRepeat { generation: u64, action: AbRepeatAction },
     SetVolume(f32),
     SetEqualizer {
@@ -348,6 +382,8 @@ pub enum PlayerCommand {
     /// Moves a track within the user queue, context order or autoplay tail.
     MoveUpcoming { from: usize, to: usize },
     AppendDj { revision: u64, tracks: Vec<Track> },
+    /// Appends additional tracks to the active context (e.g. full artist discography) without interrupting playback.
+    ExtendContext { context_uri: String, tracks: Vec<Track> },
     SkipDjSpeech(bool),
     Stop,
     /// Replaces the context/volume without starting playback (used for restore).
@@ -358,6 +394,8 @@ pub enum PlayerCommand {
         index: usize,
         position_ms: u64,
         volume: f32,
+        /// Songs played before, the latest first, when this follows a restart.
+        played: Option<Vec<Track>>,
     },
 }
 
@@ -367,6 +405,7 @@ pub struct Player {
     eq: Arc<EqShared>,
     tx: Sender<PlayerCommand>,
     shared: Arc<Mutex<Arc<PlayerState>>>,
+    waker: PlayerWaker,
 }
 
 impl Player {
@@ -383,6 +422,8 @@ impl Player {
         let shared2 = shared.clone();
         let eq = Arc::new(EqShared::new());
         let output_eq = eq.clone();
+        let waker: PlayerWaker = Arc::new(OnceLock::new());
+        let engine_waker = waker.clone();
         std::thread::spawn(move || {
             // The formats an account may play say nothing about the next one.
             mystify_core::spclient::reset_format_access();
@@ -395,10 +436,20 @@ impl Player {
             };
             let sp = loader.sp.clone();
             loader.spawn(async move { sp.warm_up().await });
-            let engine = Engine::new(shared2, rx, loader, cache, output_eq);
+            let engine = Engine::new(shared2, rx, loader, cache, output_eq, engine_waker);
             engine.run();
         });
-        Self { tx, shared, eq }
+        Self { tx, shared, eq, waker }
+    }
+
+    /// Registers a wake callback invoked when non-playhead state changes
+    /// (such as queue/shuffle updates, track changes, or transport changes).
+    pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.waker.set(Box::new(wake));
+    }
+
+    pub fn has_waker(&self) -> bool {
+        self.waker.get().is_some()
     }
 
     /// Brings every song to this loudness in LUFS. `None` plays them as they are.
@@ -448,6 +499,10 @@ impl Player {
 
     pub fn seek_ms(&self, ms: u64) {
         self.send(PlayerCommand::SeekMs(ms));
+    }
+
+    pub fn seek_ms_guarded(&self, generation: u64, ms: u64) {
+        self.send(PlayerCommand::SeekMsGuarded { generation, ms });
     }
 
     pub fn set_volume(&self, volume: f32) {

@@ -1,6 +1,6 @@
 //! Local audio files: folder scanning, `spotify:local:` URI registry and
 //! conversion to playable [`Track`] values. Decoding itself lives in
-//! `mystify-audio::decode_file` (Symphonia: MP3/AAC/FLAC/Ogg/WAV).
+//! `mystify-audio::decode_file` (Symphonia: MP3/AAC/ALAC/FLAC/Ogg/WAV).
 
 use crate::catalog::{AlbumRef, ArtistRef, ImageSet, ImageSource, Track};
 use crate::error::SpotifyError;
@@ -84,6 +84,7 @@ impl LocalFile {
             disc_number: self.disc_number,
             playcount: None,
             added_at: String::new(),
+            added_by: None,
             narration: None,
         }
     }
@@ -93,11 +94,68 @@ pub fn registry_path() -> PathBuf {
     data_dir().join("local_files.json")
 }
 
+/// Canonical comparison key for a filesystem path: normalizes separators, strips
+/// redundant trailing slashes and Windows verbatim `\\?\` prefixes, and folds ASCII
+/// case on Windows/macOS so overlapping folders or mixed slashes cannot create duplicates.
+pub fn normalized_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| raw.into_owned());
+    let mut out = if cfg!(windows) {
+        stripped.replace('/', "\\")
+    } else {
+        stripped
+    };
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    while out.len() > 1 && out.ends_with(sep) {
+        // Preserve Windows drive roots like `C:\`.
+        if cfg!(windows) && out.len() == 3 && out.as_bytes()[1] == b':' {
+            break;
+        }
+        out.pop();
+    }
+    if cfg!(any(windows, target_os = "macos")) {
+        out.to_lowercase()
+    } else {
+        out
+    }
+}
+
+/// True when `path` is equal to `folder` or resides inside `folder` (case- and
+/// separator-insensitive on Windows/macOS).
+pub fn path_within(path: &Path, folder: &Path) -> bool {
+    let p = normalized_path_key(path);
+    let f = normalized_path_key(folder);
+    if p == f {
+        return true;
+    }
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    if f.ends_with(sep) {
+        p.starts_with(&f)
+    } else {
+        p.strip_prefix(&f).is_some_and(|rest| rest.starts_with(sep))
+    }
+}
+
+fn dedup_files(files: &mut Vec<LocalFile>) {
+    let mut seen_paths = HashSet::with_capacity(files.len());
+    let mut seen_uris = HashSet::with_capacity(files.len());
+    files.retain(|f| {
+        let key = normalized_path_key(&f.path);
+        seen_paths.insert(key) && seen_uris.insert(f.uri.clone())
+    });
+}
+
 pub fn load_registry_from(path: &Path) -> Vec<LocalFile> {
-    fs::read(path)
+    let mut files: Vec<LocalFile> = fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    dedup_files(&mut files);
+    files
 }
 
 pub fn load_registry() -> Vec<LocalFile> {
@@ -187,12 +245,7 @@ impl RegistryIndex {
                 score += 2;
             }
             if parsed.duration_raw > 0 && file.duration_ms > 0 {
-                let diff_ms = if parsed.extra_hash.is_some() || parsed.duration_raw > 86_400 {
-                    file.duration_ms.abs_diff(parsed.duration_raw)
-                } else {
-                    let file_secs = (file.duration_ms + 500) / 1000;
-                    file_secs.abs_diff(parsed.duration_raw).saturating_mul(1000)
-                };
+                let diff_ms = duration_diff_ms(uri, &parsed, file.duration_ms);
                 if diff_ms > 5_000 {
                     continue;
                 }
@@ -254,6 +307,25 @@ fn enc_spotify_component(s: &str) -> String {
     out
 }
 
+fn uri_meta_contains(uri: &str, needle: &str) -> bool {
+    uri.strip_prefix("spotify:local:")
+        .is_some_and(|rest| rest.split(':').take(3).any(|part| part.contains(needle)))
+}
+
+fn duration_diff_ms(uri: &str, parsed: &ParsedLocalUri, target_ms: u64) -> u64 {
+    let ms_diff = target_ms.abs_diff(parsed.duration_raw);
+    if parsed.extra_hash.is_some() || parsed.duration_raw > 86_400 || uri_meta_contains(uri, "%20") {
+        return ms_diff;
+    }
+    let target_secs = (target_ms + 500) / 1000;
+    let sec_diff = target_secs.abs_diff(parsed.duration_raw).saturating_mul(1000);
+    if !uri_meta_contains(uri, "+") && ms_diff == 0 {
+        0
+    } else {
+        sec_diff
+    }
+}
+
 pub fn parse_local_uri(uri: &str) -> Option<ParsedLocalUri> {
     let rest = uri.strip_prefix("spotify:local:")?;
     let mut parts = rest.split(':');
@@ -267,7 +339,10 @@ pub fn parse_local_uri(uri: &str) -> Option<ParsedLocalUri> {
         dur_str.parse::<u64>().ok()?
     };
     let extra_hash = parts.next().filter(|s| !s.is_empty()).map(str::to_string);
-    let duration_ms = if extra_hash.is_some() || duration_raw > 86_400 {
+    let duration_ms = if extra_hash.is_some()
+        || duration_raw > 86_400
+        || uri_meta_contains(uri, "%20")
+    {
         duration_raw
     } else {
         duration_raw.saturating_mul(1000)
@@ -357,10 +432,15 @@ pub fn same_track_uri(existing_uri: &str, candidate: &Track) -> bool {
             && !a.title.trim().is_empty()
             && norm_meta(&a.artist) == norm_meta(&b.artist)
         {
-            if a.duration_ms == 0 || b.duration_ms == 0 {
+            let target_ms = if candidate.duration_ms > 0 {
+                candidate.duration_ms
+            } else {
+                b.duration_ms
+            };
+            if a.duration_raw == 0 || target_ms == 0 {
                 return true;
             }
-            return a.duration_ms.abs_diff(b.duration_ms) <= 3_000;
+            return duration_diff_ms(existing_uri, &a, target_ms) <= 3_000;
         }
     }
     false
@@ -502,21 +582,28 @@ fn scan(mut existing: Vec<LocalFile>, folders: &[PathBuf]) -> Result<Vec<LocalFi
         fs::read_dir(folder)?;
         collect_files(folder, &mut paths);
     }
-    paths.sort();
-    paths.dedup();
-    let known: HashMap<PathBuf, String> = existing.iter().map(|f| (f.path.clone(), f.uri.clone())).collect();
-    // Remove old entries that belong to the rescanned folders.
+    // Deduplicate scanned paths using normalized keys (case/separator-insensitive on Windows/macOS).
+    let mut seen_paths = HashSet::with_capacity(paths.len());
+    paths.retain(|p| seen_paths.insert(normalized_path_key(p)));
+
+    dedup_files(&mut existing);
+    let known: HashMap<String, String> = existing
+        .iter()
+        .map(|f| (normalized_path_key(&f.path), f.uri.clone()))
+        .collect();
+    // Remove old entries that belong to the rescanned folders or match a newly scanned file.
     existing.retain(|f| {
-        !folders
-            .iter()
-            .any(|folder| f.path.starts_with(folder))
+        let key = normalized_path_key(&f.path);
+        !seen_paths.contains(&key) && !folders.iter().any(|folder| path_within(&f.path, folder))
     });
     let mut ids: HashSet<_> = existing.iter().map(|f| f.uri.clone()).collect();
     for path in paths {
-        let entry = local_file_from_path(&path, known.get(&path), &ids);
+        let key = normalized_path_key(&path);
+        let entry = local_file_from_path(&path, known.get(&key), &ids);
         ids.insert(entry.uri.clone());
         existing.push(entry);
     }
+    dedup_files(&mut existing);
     existing.sort_by(|a, b| {
         a.artist
             .to_lowercase()
@@ -546,6 +633,14 @@ pub fn path_for_uri(uri: &str) -> Option<PathBuf> {
 }
 
 pub fn all_tracks() -> Vec<Track> {
+    if let Ok(mut guard) = uri_cache().lock() {
+        if guard.is_none() {
+            *guard = Some(RegistryIndex::from_files(load_registry()));
+        }
+        if let Some(idx) = guard.as_ref() {
+            return idx.files.iter().map(LocalFile::as_track).collect();
+        }
+    }
     load_registry().iter().map(LocalFile::as_track).collect()
 }
 
@@ -577,19 +672,129 @@ pub fn cover_art_for_path(path: &Path) -> Option<Vec<u8>> {
     None
 }
 
-/// Loads local lyrics for a `spotify:local:` URI from a sibling `.lrc`/`.txt`
-/// file, falling back to embedded lyrics tags (`USLT` / `LYRICS`).
+fn hash_uri_key(uri: &str) -> u64 {
+    uri.trim()
+        .to_lowercase()
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
+}
+
+/// Fallback location inside Mystify's data folder for custom local `.lrc` files
+/// when the audio folder isn't writable or the track file is unavailable.
+pub fn custom_lyrics_path(uri: &str) -> PathBuf {
+    crate::user_data::data_dir()
+        .join("lyrics")
+        .join(format!("{:016x}.lrc", hash_uri_key(uri)))
+}
+
+/// Formats timed/untimed editor lines into standard `.lrc` format (`[mm:ss.xx] text`).
+pub fn format_lrc(lines: &[(Option<u64>, String)]) -> String {
+    let mut out = String::new();
+    for (time, words) in lines {
+        let trimmed = words.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(ms) = time {
+            let total_cs = ms / 10;
+            let mins = total_cs / 6000;
+            let secs = (total_cs / 100) % 60;
+            let cs = total_cs % 100;
+            out.push_str(&format!("[{mins:02}:{secs:02}.{cs:02}] {trimmed}\n"));
+        } else {
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Decodes lyrics file bytes (UTF-8, UTF-16, or legacy encodings such as Windows-1251).
+pub fn decode_lyrics_bytes(bytes: &[u8]) -> String {
+    mystify_audio::text::decode(bytes)
+}
+
+/// Parses raw plain text or `.lrc` text into editable `(optional timestamp_ms, line_text)` entries.
+pub fn parse_lrc_editor_lines(raw: &str) -> Vec<(Option<u64>, String)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut rest = line.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        let mut stamp: Option<u64> = None;
+        while let Some(after) = rest.strip_prefix('[') {
+            let Some(close) = after.find(']') else { break };
+            let tag = &after[..close];
+            if let Some((m_s, s_s)) = tag.split_once(':') {
+                if let (Ok(m), Ok(s)) = (m_s.trim().parse::<u64>(), s_s.trim().parse::<f64>()) {
+                    if s.is_finite() && s >= 0.0 && s < 60.0 {
+                        stamp = Some(m.saturating_mul(60_000).saturating_add((s * 1000.0).round() as u64));
+                        rest = after[close + 1..].trim();
+                        continue;
+                    }
+                }
+            }
+            // Skip metadata tags like [ar:...] or [ti:...]
+            if tag.contains(':') {
+                rest = "";
+            }
+            break;
+        }
+        if !rest.is_empty() {
+            out.push((stamp, rest.to_owned()));
+        }
+    }
+    out
+}
+
+/// Saves custom or time-synced `.lrc` lyrics for a local track.
+/// Writes beside the audio file as `<audio>.lrc` when writable; otherwise saves
+/// inside Mystify's data folder (`lyrics/<hash>.lrc`).
+pub fn save_local_lyrics(uri: &str, content: &str) -> Result<PathBuf, String> {
+    if let Some(audio) = path_for_uri(uri) {
+        let sidecar = audio.with_extension("lrc");
+        if let Some(parent) = sidecar.parent() {
+            if parent.is_dir() && fs::write(&sidecar, content.as_bytes()).is_ok() {
+                return Ok(sidecar);
+            }
+        }
+    }
+    let fallback = custom_lyrics_path(uri);
+    if let Some(parent) = fallback.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create lyrics dir: {e}"))?;
+    }
+    fs::write(&fallback, content.as_bytes()).map_err(|e| format!("write lyrics: {e}"))?;
+    Ok(fallback)
+}
+
+/// Loads local lyrics for a `spotify:local:` URI from a sibling `.lrc`/`.txt`/`.xml`
+/// file, custom saved `.lrc` in Mystify's data folder, or embedded tags (`USLT` / `LYRICS`).
 pub fn load_local_lyrics(uri: &str) -> Option<crate::lyrics::Lyrics> {
-    let path = path_for_uri(uri)?;
-    let mut parsed = if let Some((timed, bytes)) = lyric_sidecar(&path) {
-        crate::lyrics::parse_lrc(timed, &bytes)
+    let mut parsed = if let Some(path) = path_for_uri(uri) {
+        if let Some((timed, bytes)) = lyric_sidecar(&path) {
+            crate::lyrics::parse_lrc(timed, &bytes)
+        } else {
+            None
+        }
     } else {
         None
     };
     if parsed.is_none() {
-        let text = mystify_audio::local::probe_embedded_lyrics(&path)?;
-        let timed = text.contains('[') && text.contains(':');
-        parsed = crate::lyrics::parse_lrc(timed, text.as_bytes());
+        let custom = custom_lyrics_path(uri);
+        if let Ok(bytes) = fs::read(&custom) {
+            let decoded = mystify_audio::text::decode(&bytes);
+            let timed = decoded.contains('[') && decoded.contains(':');
+            parsed = crate::lyrics::parse_lrc(timed, decoded.as_bytes());
+        }
+    }
+    if parsed.is_none() {
+        if let Some(path) = path_for_uri(uri) {
+            if let Some(text) = mystify_audio::local::probe_embedded_lyrics(&path) {
+                let timed = text.contains('[') && text.contains(':');
+                parsed = crate::lyrics::parse_lrc(timed, text.as_bytes());
+            }
+        }
     }
     parsed.map(|mut l| {
         l.provider_display_name = Some("Local file".into());
@@ -629,6 +834,19 @@ mod tests {
             "spotify:local:A%20B:Alb:T%3A1:1234"
         );
         assert!(is_local_uri("spotify:local:A:Alb:T:1234"));
+    }
+
+    #[test]
+    fn format_and_parse_lrc_editor_lines_roundtrip() {
+        let sample = vec![
+            (Some(12_340), "First line".to_owned()),
+            (Some(75_050), "Second line".to_owned()),
+            (None, "Untimed note".to_owned()),
+        ];
+        let lrc = format_lrc(&sample);
+        assert_eq!(lrc, "[00:12.34] First line\n[01:15.05] Second line\nUntimed note\n");
+        let parsed = parse_lrc_editor_lines(&format!("[ar:Artist]\n{lrc}"));
+        assert_eq!(parsed, sample);
     }
 
     #[test]
@@ -819,5 +1037,129 @@ mod tests {
         assert!(same_track_uri("spotify:local:Daft+Punk:RAM:Instant+Crush:337", &track));
         assert!(same_track_uri("spotify:local:Daft+Punk:RAM:Instant+Crush:338", &track));
         assert!(!same_track_uri("spotify:local:Other:RAM:Instant+Crush:337", &track));
+    }
+
+    #[test]
+    fn short_local_uris_handle_ms_and_seconds_without_false_positives() {
+        for dur in [3_000, 30_000, 60_000, 86_400] {
+            let uri = make_uri("My Artist", "Alb", "Short Intro", dur);
+            let parsed = parse_local_uri(&uri).unwrap();
+            assert_eq!(parsed.duration_raw, dur);
+            assert_eq!(parsed.duration_ms, dur, "short Mystify URI {uri} must stay in ms");
+        }
+
+        assert_eq!(
+            parse_local_uri("spotify:local:My+Artist:Alb:Short+Intro:30").unwrap().duration_ms,
+            30_000
+        );
+        assert_eq!(
+            parse_local_uri("spotify:local:Artist:Alb:Intro:60").unwrap().duration_ms,
+            60_000
+        );
+
+        // Single-word Mystify ms URI <= 86_400 matches in RegistryIndex::lookup (bypassing by_uri)
+        // and in same_track_uri.
+        let single_word = LocalFile {
+            uri: make_uri("Artist", "Album", "Intro", 60_000),
+            path: PathBuf::from("C:/music/intro.mp3"),
+            title: "Intro".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 60_000,
+            track_number: 1,
+            disc_number: 1,
+        };
+        let index = RegistryIndex::from_files(vec![single_word.clone()]);
+        assert_eq!(
+            index.lookup("spotify:local:Artist::Intro:60000").map(|f| f.path.as_path()),
+            Some(single_word.path.as_path())
+        );
+        assert_eq!(
+            index.lookup("spotify:local:Artist::Intro:60").map(|f| f.path.as_path()),
+            Some(single_word.path.as_path())
+        );
+        let spotify_short = Track {
+            uri: "spotify:local:Artist:Album:Intro:60".into(),
+            title: "Intro".into(),
+            artist_names: "Artist".into(),
+            duration_ms: 60_000,
+            ..Default::default()
+        };
+        assert!(same_track_uri(&single_word.uri, &spotify_short));
+
+        // Multi-word Mystify ms URI matches Spotify seconds URI with ±1s rounding.
+        let multi_word_ms = make_uri("My Artist", "Alb", "Short Intro", 30_000);
+        let multi_word_spotify = Track {
+            uri: "spotify:local:My+Artist:Alb:Short+Intro:31".into(),
+            title: "Short Intro".into(),
+            artist_names: "My Artist".into(),
+            duration_ms: 31_000,
+            ..Default::default()
+        };
+        assert!(same_track_uri(&multi_word_ms, &multi_word_spotify));
+
+        // Short clip must not falsely match a 180s Spotify track with the same artist/title.
+        let clip = LocalFile {
+            uri: make_uri("Artist", "Album", "Intro", 3_000),
+            path: PathBuf::from("C:/music/clip.mp3"),
+            title: "Intro".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 3_000,
+            track_number: 1,
+            disc_number: 1,
+        };
+        let clip_index = RegistryIndex::from_files(vec![clip.clone()]);
+        assert!(clip_index.lookup("spotify:local:Artist:Album:Intro:180").is_none());
+        let clip_track = Track {
+            uri: "spotify:local:Artist:Album:Intro:3".into(),
+            title: "Intro".into(),
+            artist_names: "Artist".into(),
+            duration_ms: 3_000,
+            ..Default::default()
+        };
+        assert!(!same_track_uri("spotify:local:Artist:Album:Intro:180", &clip_track));
+
+        // Tracks > 86.4s continue to parse and match correctly.
+        let long_uri = make_uri("Daft Punk", "RAM", "Instant Crush", 337_400);
+        assert_eq!(parse_local_uri(&long_uri).unwrap().duration_ms, 337_400);
+        assert_eq!(
+            parse_local_uri("spotify:local:Daft+Punk:RAM:Instant+Crush:337").unwrap().duration_ms,
+            337_000
+        );
+    }
+
+    #[test]
+    fn scan_and_load_deduplicate_overlapping_and_mixed_case_paths() {
+        let dir = std::env::temp_dir().join(format!("mystify-local-dedup-{}", std::process::id()));
+        let sub = dir.join("Sub");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&sub).unwrap();
+        let song = sub.join("Artist - Track.mp3");
+        fs::write(&song, b"").unwrap();
+
+        // Overlapping parent + child folders must never produce duplicate entries.
+        let found = scan(vec![], &[dir.clone(), sub.clone(), song.clone()]).unwrap();
+        assert_eq!(found.len(), 1);
+
+        // Rescanning with a trailing slash or alternate casing keeps the same single URI.
+        let alt_dir = PathBuf::from(format!("{}/", dir.to_string_lossy().replace('\\', "/")));
+        let rescanned = scan(found.clone(), &[alt_dir]).unwrap();
+        assert_eq!(rescanned.len(), 1);
+        assert_eq!(rescanned[0].uri, found[0].uri);
+
+        // Pre-existing duplicate entries in local_files.json are healed on load.
+        let reg = dir.join("local_files.json");
+        let dup = LocalFile {
+            uri: format!("{}:deadbeef", found[0].uri),
+            path: PathBuf::from(song.to_string_lossy().replace('\\', "/")),
+            ..found[0].clone()
+        };
+        save_registry_to(&reg, &[found[0].clone(), dup]).unwrap();
+        let loaded = load_registry_from(&reg);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].uri, found[0].uri);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

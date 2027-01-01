@@ -418,6 +418,66 @@ impl Desk {
                         }
                     }
                     ui.space(space);
+                    // Local mix backup (Spotify does not expose cloud-saved playlist mix transitions via API).
+                    let backup_row = row(ui, 30.);
+                    let exp_w = button_width(ui, tr("Copy mix JSON"), 12., 32., 126.);
+                    let imp_w = button_width(ui, tr("Paste mix JSON"), 12., 32., 130.);
+                    if pill(
+                        ui,
+                        "mix-export-json",
+                        sub(backup_row, 0., 1., exp_w, 28.),
+                        tr("Copy mix JSON"),
+                        Some(Icon::Copy),
+                        false,
+                    ) {
+                        if let Some(m) = self.extra.mixes.get(&e.list) {
+                            if let Ok(json) = serde_json::to_string_pretty(m) {
+                                ui.ctx.copy_text(json);
+                                ui.ctx.toast(Some(Icon::Check), tr("Mix transitions copied to clipboard"));
+                            }
+                        }
+                    }
+                    if pill(
+                        ui,
+                        "mix-import-json",
+                        sub(backup_row, exp_w + 8., 1., imp_w, 28.),
+                        tr("Paste mix JSON"),
+                        Some(Icon::Download),
+                        false,
+                    ) {
+                        if let Some(raw) = ui.ctx.clipboard_text() {
+                            match serde_json::from_str::<mixer::Mix>(&raw) {
+                                Ok(imported) => {
+                                    let count = imported.pairs.len();
+                                    let entry = self.extra.mixes.entry(e.list.clone()).or_default();
+                                    entry.pairs.extend(imported.pairs);
+                                    entry.on = true;
+                                    e.saved = entry.pairs.get(&mixer::pair(&e.songs[0].uri, &e.songs[1].uri)).copied();
+                                    e.draft = e.saved;
+                                    self.save();
+                                    ui.ctx.toast(
+                                        Some(Icon::Check),
+                                        tf("Imported {count} mix transitions", &[("count", &count.to_string())]),
+                                    );
+                                }
+                                Err(_) => {
+                                    ui.ctx.toast(Some(Icon::Warning), tr("Clipboard does not contain valid Mystify mix JSON"));
+                                }
+                            }
+                        } else {
+                            ui.ctx.toast(Some(Icon::Warning), tr("Clipboard is empty"));
+                        }
+                    }
+                    let note_row = row(ui, 18.);
+                    text(
+                        ui,
+                        note_row,
+                        tr("Mix transitions are stored locally on this computer."),
+                        11.5,
+                        Weight::Regular,
+                        MUTED,
+                    );
+                    ui.space(space);
                 });
         });
         // A resize or losing focus can remove the dragged widget before pointer-up.

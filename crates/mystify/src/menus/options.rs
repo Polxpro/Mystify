@@ -39,14 +39,80 @@ impl Desk {
             ShuffleStyle => {
                 use mystify_player::ShuffleMode;
                 for (mode, label) in Self::shuffle_choices() {
-                    let icon = if mode == self.shuffle_mode() { Icon::Check } else { Icon::Shuffle };
+                    let icon = if mode == self.shuffle_mode() {
+                        Icon::Check
+                    } else {
+                        Self::shuffle_style_icon(mode)
+                    };
                     let hint = match mode {
                         ShuffleMode::Random => tr("Any order"),
                         ShuffleMode::Balanced => tr("Space out artists"),
                         ShuffleMode::Fresh => tr("Less recent first"),
+                        ShuffleMode::Smart => tr("Mix in recommendations"),
                     };
                     list.push(Entry::new(icon, label, Do::ShuffleMode(mode)).hint(hint));
                 }
+            }
+            ProfileMenu => {
+                if let Some(Page::Profile(user)) = self.pages.get(&Route::Profile).map(AsRef::as_ref) {
+                    if !user.username.is_empty() {
+                        list.push(Entry::new(
+                            Icon::User,
+                            tr("Profile"),
+                            Do::Open(Route::User(format!("spotify:user:{}", user.username))),
+                        ));
+                    }
+                }
+                list.push(Entry::new(Icon::Gear, tr("Settings"), Do::Open(Route::Settings)));
+                let mut need_div = true;
+                if !self.extra.features.disable_friends {
+                    let mut e = Entry::new(Icon::User, tr("Listening activity"), Do::ToggleFriends);
+                    if need_div {
+                        e = e.divider();
+                        need_div = false;
+                    }
+                    list.push(e);
+                }
+                if !self.extra.features.disable_extensions {
+                    let mut e = Entry::new(Icon::Layers, tr("Extensions"), Do::Open(Route::extensions()));
+                    if need_div {
+                        e = e.divider();
+                        need_div = false;
+                    }
+                    list.push(e);
+                }
+                if !self.extra.features.disable_whats_new {
+                    let mut wn = Entry::new(Icon::Sparkles, tr("What's New"), Do::Open(Route::Releases));
+                    if need_div {
+                        wn = wn.divider();
+                        need_div = false;
+                    }
+                    list.push(wn);
+                }
+                if !self.extra.features.disable_local_files {
+                    let mut lf = Entry::new(Icon::Folder, tr("Local files"), Do::Open(Route::Files));
+                    if need_div {
+                        lf = lf.divider();
+                        need_div = false;
+                    }
+                    list.push(lf);
+                }
+                if !self.extra.features.disable_history {
+                    let mut hi = Entry::new(Icon::Clock, tr("History"), Do::Open(Route::Listening));
+                    if need_div {
+                        hi = hi.divider();
+                    }
+                    list.push(hi);
+                }
+                list.push(
+                    Entry::new(
+                        Icon::Eye,
+                        tr("Private session"),
+                        Do::TogglePrivateSession,
+                    )
+                    .hint(if self.extra.private_session { tr("On") } else { tr("Off") })
+                    .divider(),
+                );
             }
             Lyric { line, full } => {
                 if !line.trim().is_empty() {
@@ -86,6 +152,16 @@ impl Desk {
                             folder,
                         }),
                     ))
+                }
+                if !self.v.offline {
+                    list.push(
+                        Entry::new(
+                            Icon::Upload,
+                            tr("Import to Your Library"),
+                            Do::PickImportAudio,
+                        )
+                        .divider(),
+                    );
                 }
             }
             Song(t, src) => return self.song_options(t, src.as_ref(), ctx),
@@ -188,24 +264,23 @@ impl Desk {
             add = add.divider();
         }
         list.push(add);
-        if !local {
-            if t.uri.starts_with("spotify:track:")
-                || (t.uri.starts_with("spotify:episode:")
-                    && (self.likes.contains(&t.uri)
-                        || t.album.is_some()
-                        || self.route == Route::item(LIKED)))
-            {
-                let saved = self.saved(&t.uri);
-                list.push(Entry::new(
-                    Icon::Heart,
-                    if saved {
-                        tr("Remove from Liked Songs")
-                    } else {
-                        tr("Add to Liked Songs")
-                    },
-                    Do::Change(Change::Like(t.clone(), !saved)),
-                ));
-            }
+        if t.uri.starts_with("spotify:track:")
+            || local
+            || (t.uri.starts_with("spotify:episode:")
+                && (self.likes.contains(&t.uri)
+                    || t.album.is_some()
+                    || self.route == Route::item(LIKED)))
+        {
+            let saved = self.saved(&t.uri);
+            list.push(Entry::new(
+                Icon::Heart,
+                if saved {
+                    tr("Remove from Liked Songs")
+                } else {
+                    tr("Add to Liked Songs")
+                },
+                Do::Change(Change::Like(t.clone(), !saved)),
+            ));
         }
         if available {
             list.push(Entry::new(
@@ -213,6 +288,16 @@ impl Desk {
                 tr("Add to queue"),
                 Do::Queue(false),
             ));
+        }
+        if local && available && !self.v.offline {
+            list.push(Entry::new(
+                Icon::Upload,
+                tr("Import to Spotify"),
+                Do::ImportLocal(t.clone()),
+            ));
+        }
+        if local {
+            list.push(Entry::new(Icon::Pencil, tr("Fix artwork & info"), Do::FixLocal(Box::new(t.clone()))));
         }
         if !local && offline::can_download(t) {
             list.push(Entry::new(
@@ -259,7 +344,7 @@ impl Desk {
                 )
                 .divider(),
             );
-            if t.uri.starts_with("spotify:track:") {
+            if !self.extra.features.disable_quick_discover && t.uri.starts_with("spotify:track:") {
                 list.push(discover_entry(discover::Seed::song(t)));
             }
             let artists: Vec<ArtistRef> = t
@@ -296,11 +381,16 @@ impl Desk {
                 ));
             }
         }
+        let mut is_cloud_local = false;
         if let Some((u, id)) = src {
             if let Some(Page::List(p)) =
                 self.pages.get(&Route::item(u)).map(AsRef::as_ref)
             {
-                if let Some(i) = p.uids.iter().position(|v| v == id) {
+                if u.starts_with("spotify:playlist:37i9dQZE")
+                    && p.title.eq_ignore_ascii_case("Local Files")
+                {
+                    is_cloud_local = true;
+                } else if let Some(i) = p.uids.iter().position(|v| v == id) {
                     let mv = |pos| Do::Change(Change::Move(u.clone(), id.clone(), pos));
                     let mut added = false;
                     let mut add = |entry: Entry| {
@@ -340,14 +430,46 @@ impl Desk {
                             ))
                         }
                     }
-                    add(Entry::new(
-                        Icon::Trash,
-                        tr("Remove from playlist"),
-                        Do::Change(Change::Remove(u.clone(), id.clone())),
-                    )
+                    let picked = self.selected_rows(p);
+                    add(if picked.len() > 1 && picked.contains(id) {
+                        Entry::new(
+                            Icon::Trash,
+                            &format!("{} ({})", tr("Remove from playlist"), picked.len()),
+                            Do::Change(Change::RemoveMany(u.clone(), picked)),
+                        )
+                    } else {
+                        Entry::new(
+                            Icon::Trash,
+                            tr("Remove from playlist"),
+                            Do::Change(Change::Remove(u.clone(), id.clone())),
+                        )
+                    }
                     .danger())
                 }
             }
+        }
+        if !is_cloud_local {
+            if let Some(cloud_uri) = self
+                .extra
+                .cloud_local_playlist
+                .as_ref()
+                .map(|c| c.uri.as_str())
+            {
+                if self.route == Route::item(cloud_uri) {
+                    is_cloud_local = true;
+                }
+            }
+        }
+        if is_cloud_local && !self.v.offline && t.uri.starts_with("spotify:episode:") {
+            list.push(
+                Entry::new(
+                    Icon::Trash,
+                    tr("Delete imported file"),
+                    Do::DeleteImported(t.uri.clone(), t.title.clone()),
+                )
+                .danger()
+                .divider(),
+            );
         }
         if !local {
             list.push(share_entry(&t.uri, ctx).divider());
@@ -401,7 +523,9 @@ impl Desk {
                 seed: String::new(),
             },
         ));
-        list.push(discover_entry(discover::Seed { name: name.to_owned(), context: uri.to_owned(), track: String::new() }));
+        if !self.extra.features.disable_quick_discover {
+            list.push(discover_entry(discover::Seed { name: name.to_owned(), context: uri.to_owned(), track: String::new() }));
+        }
         list.push(Entry::new(
             Icon::Warning,
             tr("Report"),
@@ -505,7 +629,7 @@ impl Desk {
                 .danger(),
             );
         }
-        if u.starts_with("spotify:playlist:") {
+        if !self.extra.features.disable_quick_discover && u.starts_with("spotify:playlist:") {
             list.push(discover_entry(discover::Seed { name: name.to_owned(), context: u.clone(), track: String::new() }));
         }
         if u.starts_with("spotify:playlist:")
@@ -524,11 +648,7 @@ impl Desk {
                     Do::CoverReset(u.clone()),
                 ));
             }
-            if self
-                .download
-                .as_ref()
-                .is_some_and(|d| canonical_uri(&d.uri) == canonical_uri(&u))
-            {
+            if self.is_downloading(&u) {
                 list.push(Entry::new(
                     Icon::Close,
                     tr("Cancel download"),

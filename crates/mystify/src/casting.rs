@@ -1,10 +1,11 @@
-//! Google Cast devices in the list of devices.
+//! Google Cast and DLNA / UPnP / Sonos devices in the list of devices.
 //!
-//! The network is searched only while that list is open. A device that is picked gets Spotify first.
-//! Then it is in Spotify's own list, and playback moves to it as to any other.
+//! The network is searched only while that list is open. A Google Cast device
+//! gets Spotify first, then joins Spotify Connect. UPnP/DLNA and Sonos speakers
+//! stream directly through `upnp_cast`.
 use super::*;
-use mystify_core::cast::{Problem, Speaker};
 use connect::{DeviceKind, DeviceView};
+use mystify_core::cast::{Problem, Speaker};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Spotify lists a device this long after it was signed in there, at the latest.
@@ -15,6 +16,7 @@ const ASK_EVERY: f64 = 2.;
 #[derive(Default)]
 pub struct Casting {
     pub speakers: Vec<Speaker>,
+    pub upnp: upnp_cast::UpnpCast,
     search: Option<Search>,
     start: Option<Start>,
 }
@@ -35,16 +37,16 @@ struct Start {
 
 impl Casting {
     pub fn is_starting(&self, id: &str) -> bool {
-        self.start.as_ref().is_some_and(|s| s.speaker.id == id)
+        self.start.as_ref().is_some_and(|s| s.speaker.id == id) || self.upnp.is_starting(id)
     }
     pub fn cancel(&mut self) {
         self.start = None
     }
-    /// `devices` of Spotify, and the Cast devices that Spotify does not run on yet.
+    /// `devices` of Spotify, Cast devices not yet running Spotify, and discovered UPnP/Sonos speakers.
     pub fn with_speakers(&self, devices: &[DeviceView]) -> Vec<DeviceView> {
         let ready = |id: &str| devices.iter().any(|d| d.id == id && !d.is_offline);
         let waiting: Vec<&Speaker> = self.speakers.iter().filter(|s| !ready(&s.id)).collect();
-        devices
+        let mut out: Vec<DeviceView> = devices
             .iter()
             .filter(|d| waiting.iter().all(|s| s.id != d.id))
             .cloned()
@@ -57,13 +59,18 @@ impl Casting {
                 can_transfer: true,
                 ..Default::default()
             }))
-            .collect()
+            .collect();
+        self.upnp.append_devices(&mut out);
+        out
     }
 }
 
 impl Desk {
-    /// Plays on the device with this id, which may be a Cast device that needs Spotify first.
+    /// Plays on the device with this id, which may be a UPnP/Sonos speaker or a Cast device.
     pub fn play_on(&mut self, ctx: &mut Context, id: &str) {
+        if self.upnp_play_on(ctx, id) {
+            return;
+        }
         let listed = self.v.connect.cluster.as_ref().is_some_and(|c| c.device(id).is_some_and(|d| !d.is_offline));
         match self.v.casting.speakers.iter().find(|s| s.id == id).cloned() {
             Some(speaker) if !listed => {
@@ -95,6 +102,7 @@ impl Desk {
     }
     /// Searches while the list is open, and moves playback once Spotify lists the device.
     pub fn sync_casting(&mut self, ctx: &mut Context) {
+        self.sync_upnp();
         let open = self.v.pane == Pane::Connect && !self.extra.no_connect && self.v.connect.connected && !cfg!(test);
         if !open {
             self.v.casting.search = None

@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 mod journal;
 mod page;
 pub mod picture;
+mod recap;
 #[cfg(test)]
 mod tests;
 
@@ -18,7 +19,7 @@ pub(crate) fn account_key(user: &str) -> String {
 }
 
 /// Save the day and time as the listener saw them, even if they later change zones.
-fn local_time() -> (i64, u16) {
+pub(crate) fn local_time() -> (i64, u16) {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::SYSTEMTIME;
@@ -55,6 +56,19 @@ pub(crate) fn local_hour() -> u8 {
     (local_time().1 / 60) as u8
 }
 
+pub(super) fn image_set_from_url(url: &str) -> ImageSet {
+    if url.is_empty() {
+        return ImageSet::default();
+    }
+    ImageSet {
+        sources: vec![ImageSource {
+            url: url.to_owned(),
+            width: Some(300),
+            height: Some(300),
+        }],
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Play {
     started_ms: u64,
@@ -63,6 +77,8 @@ struct Play {
     uri: String,
     title: String,
     artists: Vec<ArtistRef>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    art: String,
     duration_ms: u64,
     explicit: bool,
     source: String,
@@ -85,8 +101,9 @@ impl Play {
         } else {
             &state.context_label
         };
-        let playlist = (state.from_context && state.context_uri.starts_with("spotify:playlist:"))
-            .then(|| state.context_uri.clone());
+        let playlist = Some(found::list_of(&state.context_uri))
+            .filter(|list| state.from_context && list.starts_with("spotify:playlist:"))
+            .map(str::to_owned);
         Self {
             started_ms: session::now_ms(),
             day,
@@ -94,6 +111,7 @@ impl Play {
             uri: t.uri.clone(),
             title: t.title.clone(),
             artists,
+            art: t.art.pick(300).unwrap_or_default().to_owned(),
             duration_ms: t.duration_ms,
             explicit: t.explicit,
             source: source.into(),
@@ -113,6 +131,7 @@ impl Play {
             title: self.title.clone(),
             artists: self.artists.clone(),
             artist_names: self.artist_names(),
+            art: image_set_from_url(&self.art),
             duration_ms: self.duration_ms,
             explicit: self.explicit,
             playable: true,
@@ -156,12 +175,51 @@ pub struct Listening {
     cleared_generation: Option<u64>,
     journal: Option<journal::Journal>,
     loading: bool,
+    want_load: bool,
+    full_loaded: bool,
+    left_page_at: Option<Instant>,
     error: Option<&'static str>,
     confirm_clear: bool,
     page: page::Page,
+    pub(crate) art_cache: HashMap<String, ImageSet>,
+    pub(crate) art_requested: HashMap<String, f64>,
 }
 
 impl Listening {
+    const ART_CACHE_CAP: usize = 400;
+    const ART_RETRY_CAP: usize = 500;
+
+    pub(crate) fn insert_art(&mut self, uri: String, art: ImageSet) {
+        if art.sources.is_empty() {
+            return;
+        }
+        if self.art_cache.len() >= Self::ART_CACHE_CAP && !self.art_cache.contains_key(&uri) {
+            let drop_keys: Vec<String> = self.art_cache.keys().take(100).cloned().collect();
+            for key in drop_keys {
+                self.art_cache.remove(&key);
+            }
+        }
+        self.art_cache.insert(uri, art);
+    }
+
+    pub(crate) fn mark_art_retry(&mut self, uri: String, until: f64, now: f64) {
+        if self.art_requested.len() >= Self::ART_RETRY_CAP {
+            self.art_requested.retain(|_, &mut t| now < t);
+            if self.art_requested.len() >= Self::ART_RETRY_CAP {
+                let drop_keys: Vec<String> = self
+                    .art_requested
+                    .iter()
+                    .filter(|(_, t)| t.is_finite())
+                    .take(100)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in drop_keys {
+                    self.art_requested.remove(&key);
+                }
+            }
+        }
+        self.art_requested.insert(uri, until);
+    }
     fn send(&mut self, change: journal::Change) {
         if let Some(j) = &self.journal {
             if j.send(change).is_err() {
@@ -170,7 +228,7 @@ impl Listening {
         }
     }
 
-    fn checkpoint(&mut self) {
+    pub(crate) fn checkpoint(&mut self) {
         if let (Some(a), Some(p)) = (&mut self.active, self.plays.back()) {
             a.saved_ms = p.heard_ms;
             self.send(journal::Change::Progress(p.started_ms, p.heard_ms, p.skipped));
@@ -189,7 +247,11 @@ impl Listening {
         self.cleared_generation = Some(generation);
         self.plays.clear();
         self.page = page::Page::default();
+        self.art_cache.clear();
+        self.art_requested.clear();
         self.loading = false; // Ignore a load that was queued before Clear.
+        self.want_load = false;
+        self.full_loaded = true;
         self.confirm_clear = false;
         self.send(journal::Change::Clear);
     }
@@ -245,11 +307,12 @@ impl Listening {
             self.page.appended(&self.plays, evicted);
             self.active = Some(Active { generation: state.playback_generation, sample: None, saved_ms: 0 });
         }
+        let active_idx = self.plays.len().saturating_sub(1);
         if let (Some(a), Some(p)) = (&mut self.active, self.plays.back_mut()) {
             let delta = a.progress(now, state.position_ms);
             if delta != 0 {
                 p.heard_ms += delta;
-                self.page.progress(p.day, delta);
+                self.page.progress(p.day, delta, active_idx);
                 if p.heard_ms - a.saved_ms >= 60_000 {
                     self.checkpoint();
                 }
@@ -257,25 +320,83 @@ impl Listening {
         }
     }
 
+    /// Requests lazy loading of the full on-disk history into RAM.
+    pub(crate) fn ensure_loaded(&mut self) {
+        self.left_page_at = None;
+        if self.full_loaded || self.loading {
+            return;
+        }
+        if let Some(j) = &self.journal {
+            if j.send(journal::Change::Load).is_ok() {
+                self.loading = true;
+                self.want_load = false;
+            }
+        } else {
+            self.want_load = true;
+        }
+    }
+
+    /// Releases full historical plays from RAM after staying off the History page.
+    pub(crate) fn unload_if_idle(&mut self, now: Instant) {
+        const IDLE_UNLOAD: Duration = Duration::from_secs(60);
+        const SESSION_KEEP: usize = 32;
+        if !self.full_loaded || self.loading {
+            return;
+        }
+        let since = *self.left_page_at.get_or_insert(now);
+        if now.duration_since(since) < IDLE_UNLOAD {
+            return;
+        }
+        let keep = SESSION_KEEP.max(usize::from(self.active.is_some()));
+        if self.plays.len() > keep {
+            self.plays.drain(..self.plays.len() - keep);
+        }
+        self.plays.shrink_to_fit();
+        self.page = page::Page::default();
+        self.art_cache.clear();
+        self.art_cache.shrink_to_fit();
+        self.art_requested.clear();
+        self.art_requested.shrink_to_fit();
+        self.full_loaded = false;
+        self.left_page_at = None;
+    }
+
+    fn merge_loaded(&mut self, mut log: VecDeque<Play>) {
+        if !self.plays.is_empty() {
+            let mut seen: HashSet<u64> = log.iter().map(|p| p.started_ms).collect();
+            for play in self.plays.drain(..) {
+                if seen.insert(play.started_ms) {
+                    log.push_back(play);
+                }
+            }
+        }
+        log.drain(..log.len().saturating_sub(KEEP));
+        self.plays = log;
+        self.full_loaded = true;
+        self.loading = false;
+        self.page.invalidate();
+    }
+
     fn poll(&mut self, user: &str, player: &Player, enabled: bool) {
         if self.journal.is_none() && self.error.is_none() {
             let path = user_data::data_dir().join("listening").join(format!("{}.jsonl", account_key(user)));
             match journal::Journal::open(path) {
                 Ok(j) => {
+                    if self.want_load {
+                        if j.send(journal::Change::Load).is_ok() {
+                            self.loading = true;
+                            self.want_load = false;
+                        }
+                    }
                     self.journal = Some(j);
-                    self.loading = true;
                 }
                 Err(_) => self.error = Some("Could not start the local listening history writer."),
             }
         }
         while let Some(msg) = self.journal.as_ref().and_then(|j| j.events.try_recv().ok()) {
             match msg {
-                journal::Event::Loaded(mut log) if self.loading => {
-                    self.loading = false;
-                    log.append(&mut self.plays);
-                    log.drain(..log.len().saturating_sub(KEEP));
-                    self.plays = log;
-                    self.page.invalidate();
+                journal::Event::Loaded(log) if self.loading => {
+                    self.merge_loaded(log);
                     if enabled {
                         player.send(PlayerCommand::SetRecentTracks(self.recent()));
                     }
@@ -300,8 +421,98 @@ impl Listening {
         self.plays.iter().rev().take_while(|p| p.day >= day).filter(|p| !p.skipped).map(|p| p.uri.as_str()).collect()
     }
 
-    fn recent(&self) -> Vec<String> {
+    pub(crate) fn recent(&self) -> Vec<String> {
         self.plays.iter().rev().take(500).map(|p| p.uri.clone()).collect()
+    }
+
+    /// Read-only listening summary for the `Mystify.stats` extension API.
+    pub(crate) fn stats_json(&mut self, days: Option<u32>, limit: usize) -> serde_json::Value {
+        self.ensure_loaded();
+        let limit = limit.clamp(1, 50);
+        let cutoff = days.map(|d| local_time().0 - i64::from(d.saturating_sub(1)));
+        let mut total_plays: u64 = 0;
+        let mut total_skips: u64 = 0;
+        let mut total_ms: u64 = 0;
+        let mut track_counts: HashMap<&str, (u64, u64, &Play)> = HashMap::new();
+        let mut artist_counts: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut recent: Vec<serde_json::Value> = Vec::new();
+
+        for p in self.plays.iter().rev() {
+            if let Some(min_day) = cutoff {
+                if p.day < min_day {
+                    break;
+                }
+            }
+            if recent.len() < limit {
+                recent.push(serde_json::json!({
+                    "uri": p.uri,
+                    "title": p.title,
+                    "artists": p.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+                    "heardMs": p.heard_ms,
+                    "durationMs": p.duration_ms,
+                    "skipped": p.skipped,
+                    "startedMs": p.started_ms,
+                    "source": p.source,
+                }));
+            }
+            total_ms = total_ms.saturating_add(p.heard_ms);
+            if p.skipped {
+                total_skips += 1;
+                continue;
+            }
+            total_plays += 1;
+            let entry = track_counts.entry(p.uri.as_str()).or_insert((0, 0, p));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(p.heard_ms);
+            for a in &p.artists {
+                if !a.name.is_empty() {
+                    let ae = artist_counts.entry(a.name.clone()).or_insert((0, 0));
+                    ae.0 += 1;
+                    ae.1 = ae.1.saturating_add(p.heard_ms);
+                }
+            }
+        }
+
+        let mut top_tracks: Vec<_> = track_counts.into_values().collect();
+        top_tracks.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let top_tracks: Vec<serde_json::Value> = top_tracks
+            .into_iter()
+            .take(limit)
+            .map(|(plays, ms, p)| {
+                serde_json::json!({
+                    "uri": p.uri,
+                    "title": p.title,
+                    "artists": p.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+                    "plays": plays,
+                    "heardMs": ms,
+                })
+            })
+            .collect();
+
+        let mut top_artists: Vec<_> = artist_counts.into_iter().collect();
+        top_artists.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| b.1 .1.cmp(&a.1 .1)));
+        let top_artists: Vec<serde_json::Value> = top_artists
+            .into_iter()
+            .take(limit)
+            .map(|(name, (plays, ms))| {
+                serde_json::json!({
+                    "name": name,
+                    "plays": plays,
+                    "heardMs": ms,
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "days": days,
+            "totalPlays": total_plays,
+            "totalSkips": total_skips,
+            "totalMs": total_ms,
+            "totalMinutes": total_ms / 60_000,
+            "topTracks": top_tracks,
+            "topArtists": top_artists,
+            "recent": recent,
+        })
     }
 }
 
@@ -316,14 +527,21 @@ impl Desk {
         if self.jobs.user.trim().is_empty() {
             return;
         }
-        let enabled = !self.extra.no_local_history;
+        let enabled = !self.extra.no_local_history && !self.extra.private_session;
         let local = self.remote_target().is_none();
+        let on_page = self.route == Route::Listening;
         let log = &mut self.v.listening;
         let was_loading = log.loading;
+        let now = Instant::now();
         if !cfg!(any(test, feature = "lab")) {
             log.poll(&self.jobs.user, &self.player, enabled);
+            if on_page {
+                log.ensure_loaded();
+            } else {
+                log.unload_if_idle(now);
+            }
         }
-        log.observe(&self.local, enabled && local, Instant::now());
+        log.observe(&self.local, enabled && local, now);
         if was_loading && !log.loading {
             self.place_own_sections();
         }
@@ -334,8 +552,10 @@ impl Desk {
             tr("Stored on this device for this account"), |this, ui| {
                 if this.setting_switch(ui, tr("Remember local listening"), !this.extra.no_local_history) {
                     this.extra.no_local_history = !this.extra.no_local_history;
+                    let active = !this.extra.no_local_history && !this.extra.private_session;
+                    this.player.send(PlayerCommand::SetLocalHistory(active));
                     let log = &mut this.v.listening;
-                    let recent = if this.extra.no_local_history { log.checkpoint(); Vec::new() } else { log.recent() };
+                    let recent = if !active { log.checkpoint(); Vec::new() } else { log.recent() };
                     this.player.send(PlayerCommand::SetRecentTracks(recent));
                     this.save();
                 }

@@ -239,8 +239,8 @@ async fn the_internet_needs_permission() {
     let Call::Fetch(request) = b.next() else { panic!() };
     let meta = Meta::parse("a.js", "");
     all.runs.push(Run {
-        id: 7, file: "a.js".into(), name: meta.name, code: "".into(), network: false, library: false, playlists: false, handle: Some(b.handle), error: None, buttons: vec![], keys: vec![], menu_items: 0,
-        settings: vec![], colors: Default::default(), fetching: Default::default(), said: None,
+        id: 7, file: "a.js".into(), name: meta.name, code: "".into(), theme: false, network: false, library: false, playlists: false, handle: Some(b.handle), error: None, buttons: vec![], keys: vec![], menu_items: 0,
+        settings: vec![], colors: Default::default(), status_badge: None, lyrics_provider: None, pages: vec![], fetching: Default::default(), said: None,
     });
     all.fetch(7, request);
     let Call::Notify { text, .. } = b.calls.recv_timeout(Duration::from_secs(20)).unwrap().1 else { panic!() };
@@ -298,9 +298,21 @@ fn the_examples_work() {
     let b = example(2);
     let Call::Theme { colors: Some(colors) } = b.next() else { panic!() };
     assert!(css::from_vars([&colors].into_iter()).accent.unwrap().luma() > 0.5);
+    let b = example(3);
+    while !matches!(b.next(), Call::Keys { keys } if keys.len() == 4) {}
+    b.handle.send(&json!({ "type": "state", "state": state(&a_song("solo", false), true, 10_000) }));
+    b.handle.send(&json!({ "type": "key", "keys": "shift+i" }));
+    while !matches!(b.next(), Call::Notify { text, .. } if text.contains("Section start marked")) {}
+    b.handle.send(&json!({ "type": "state", "state": state(&a_song("solo", false), true, 25_000) }));
+    b.handle.send(&json!({ "type": "key", "keys": "shift+o" }));
+    while !matches!(b.next(), Call::Notify { text, .. } if text.contains("Saved Section 1")) {}
+    b.handle.send(&json!({ "type": "key", "keys": "shift+l" }));
+    while !matches!(b.next(), Call::Seek { ms } if (9_500..=10_500).contains(&ms)) {}
     for (file, code) in EXAMPLES {
         let m = Meta::parse(file, code);
-        assert!(!m.network && !m.description.is_empty() && m.name != file);
+        let expects_network = matches!(file, "animated-covers.js" | "cat-jam.js");
+        assert_eq!(m.network, expects_network, "{file}");
+        assert!(!m.description.is_empty() && m.name != file);
     }
 }
 /// Those that `docs/extensions.md` offers for download.
@@ -372,6 +384,37 @@ fn permissions_parse_and_autodetect() {
     assert_eq!((m.network, m.library, m.playlists), (false, false, false));
     let granted = Enabled { file: "d.js".into(), network: false, library: true, playlists: false };
     assert!(Meta::parse("d.js", "// @permission playlists\n1").needs_more(&granted));
+}
+
+#[test]
+fn normalize_url_and_update_url_header() {
+    assert_eq!(
+        normalize_install_url("https://github.com/user/repo/blob/main/ext.js").unwrap(),
+        "https://raw.githubusercontent.com/user/repo/main/ext.js"
+    );
+    assert!(normalize_install_url("http://example.com/ext.js").is_err());
+    assert!(normalize_install_url("https://example.com/has space.js").is_err());
+    assert!(normalize_install_url("").is_err());
+    let m = Meta::parse(
+        "test.js",
+        "// @name Test\n// @updateURL https://raw.githubusercontent.com/user/repo/main/test.js\n1",
+    );
+    assert_eq!(m.update_url, "https://raw.githubusercontent.com/user/repo/main/test.js");
+}
+
+#[test]
+fn parse_extension_lyrics_handles_synced_and_plain() {
+    let synced = parse_extension_lyrics(Some("[01:02.50] Hello\n[00:10.00] Intro"), None).unwrap();
+    assert_eq!(synced.sync_type, "LINE_SYNCED");
+    assert_eq!(synced.lines.len(), 2);
+    assert_eq!(synced.lines[0].start_ms, 10_000);
+    assert_eq!(synced.lines[0].words, "Intro");
+    assert_eq!(synced.lines[1].start_ms, 62_500);
+
+    let plain = parse_extension_lyrics(None, Some("Line one\nLine two")).unwrap();
+    assert_eq!(plain.sync_type, "UNSYNCED");
+    assert_eq!(plain.lines.len(), 2);
+    assert!(parse_extension_lyrics(Some(""), Some("   ")).is_none());
 }
 
 #[test]
@@ -549,4 +592,112 @@ console.log("hi");
         assert!(!m.examples.is_empty(), "{file} should have @example");
         assert!(!m.tags.is_empty(), "{file} should have @category");
     }
+}
+
+fn theme_script(id: &str) -> Bench {
+    let script = crate::themes::files::Library::default().find(id).unwrap().script.clone().unwrap();
+    start(&script)
+}
+/// The colors a script sets next.
+fn painted(b: &Bench) -> css::CustomTheme {
+    loop {
+        match b.next() {
+            Call::Theme { colors: Some(colors) } => return css::from_vars([&colors].into_iter()),
+            Call::Error { message } => panic!("{message}"),
+            call => assert!(only_looks(&call), "{call:?}"),
+        }
+    }
+}
+#[test]
+fn the_scripts_of_themes_change_the_look() {
+    let b = theme_script("gallery:dynamic");
+    let dark = painted(&b);
+    assert!(dark.bg_top.unwrap().luma() < 0.1 && dark.parts.get(css::Part::Backdrop) == 2);
+    b.handle.send(&json!({ "type": "settings_change", "id": "light", "value": true }));
+    let light = painted(&b);
+    assert!(light.bg_top.unwrap().luma() > 0.9 && light.text.unwrap().luma() < 0.1);
+    assert!(light.accent.unwrap().luma() < dark.accent.unwrap().luma(), "both can be read");
+    let b = theme_script("gallery:chameleon");
+    let red = painted(&b);
+    b.handle.send(&json!({ "type": "state", "state": state(&Track { color: Some(0x205080), ..a_song("blue", false) }, true, 0) }));
+    let blue = painted(&b);
+    let warm = |c: Option<Color>| c.unwrap().r > c.unwrap().b;
+    assert!(warm(red.panel) && !warm(blue.panel) && !warm(blue.accent));
+    let b = theme_script("gallery:daylight");
+    let now = painted(&b);
+    b.handle.send(&json!({ "type": "settings_change", "id": "time", "value": "night" }));
+    let night = painted(&b);
+    assert_eq!((now.bg_top.is_some(), night.bg_top), (true, Some(Color::hex(0x070b1f))));
+    let b = theme_script("gallery:spectrum");
+    let start = painted(&b);
+    b.handle.send(&json!({ "type": "state", "state": state(&a_song("one", false), false, 100_000) }));
+    assert_ne!(painted(&b).accent, start.accent);
+}
+#[test]
+fn a_script_can_measure_colors() {
+    let b = start("const { theme } = Mystify; alert([theme.mix('#000000', '#ffffff', 0.5), theme.shade('#804040', 0.75), theme.hsl(-120, 1, 0.5), theme.contrast('#000000', '#ffffff').toFixed(1)].join())");
+    assert_eq!(b.said(), "#808080,#d5aaaa,#0000ff,21.0");
+    let b = start("const { theme } = Mystify; alert(['#102030', '#808080', '#f0f0f0'].every((on) => ['#401020', '#ffee00', '#808080'].every((c) => theme.contrast(theme.readable(c, on), on) >= 4.5)))");
+    assert_eq!(b.said(), "true");
+}
+#[test]
+fn a_theme_cannot_control_the_app() {
+    for call in [Call::Next, Call::Heart { on: Some(true) }, Call::PlayUri { id: 1, uri: String::new() }, Call::Copy { text: String::new() }, Call::Open { uri: String::new() }] {
+        assert!(!only_looks(&call), "{call:?}");
+    }
+    let mut all = Extensions::default();
+    let theme = |id: &str| crate::themes::files::Library::default().find(id).cloned();
+    all.set_theme(theme("gallery:dynamic").as_ref());
+    assert_eq!(all.theme.as_ref().map(|f| f.file.as_str()), Some("theme-gallery-dynamic"));
+    all.set_theme(theme("gallery:terminal").as_ref());
+    assert!(all.theme.is_none(), "this one has no script");
+}
+#[test]
+fn spicetify_compat_analyzer_and_safe_spotify_get_allowlist() {
+    use super::spicetify::{analyze_spicetify_script, is_safe_spotify_get_path, CompatLevel};
+
+    let pure = "// NAME: Skip Short\nSpicetify.Player.addEventListener('songchange', () => Spicetify.Player.next());";
+    assert_eq!(analyze_spicetify_script(pure).level, CompatLevel::Compatible);
+
+    let dom = "// document.querySelector in comment is ignored\nconst el = document.querySelector('.main-view');";
+    let rep = analyze_spicetify_script(dom);
+    assert_eq!(rep.level, CompatLevel::WebDomOnly);
+    assert!(!rep.reasons.is_empty());
+
+    let comment_only = "// document.querySelector('.ignored')\nSpicetify.showNotification('ok');";
+    assert_eq!(analyze_spicetify_script(comment_only).level, CompatLevel::Compatible);
+
+    let partial = "Spicetify.CosmosAsync.post('sp://playlist/v2/x', {});";
+    assert_eq!(analyze_spicetify_script(partial).level, CompatLevel::Partial);
+
+    // Safe read-only endpoints allowed:
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/me/top/tracks?time_range=short_term&limit=20").is_some());
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/me/top/artists").is_some());
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/me/player/recently-played?limit=10").is_some());
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/tracks/4cOdK2wGLETKBW3PvgPWqT").is_some());
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/playlists/37i9dQZF1DXcBWIGoYBM5M").is_some());
+
+    // Private account / write / traversal endpoints rejected:
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/me").is_none());
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/me/player").is_none());
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/tracks/../me").is_none());
+    assert!(is_safe_spotify_get_path("https://evil.example.com/v1/tracks/1").is_none());
+}
+#[test]
+fn cosmos_safe_get_stats_and_modal_html_stripping() {
+    let b = start("Spicetify.CosmosAsync.get('https://api.spotify.com/v1/me/top/tracks?limit=5').catch(() => {})");
+    assert!(matches!(
+        b.next(),
+        Call::SpotifyGet { url, .. } if url == "https://api.spotify.com/v1/me/top/tracks?limit=5"
+    ));
+
+    let b = start("Mystify.stats.getSummary({ days: 7, limit: 5 }).catch(() => {})");
+    assert!(matches!(
+        b.next(),
+        Call::Stats { days: Some(7), limit: Some(5), .. }
+    ));
+
+    let b = start("Spicetify.PopupModal.display({ title: 'Info', content: '<p>Hello <b>Mystify</b></p><br>&amp; friends' })");
+    let Call::Modal { text, .. } = b.next() else { panic!("expected modal") };
+    assert_eq!(text, "Hello Mystify\n\n& friends");
 }
