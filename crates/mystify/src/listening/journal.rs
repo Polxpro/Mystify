@@ -13,12 +13,19 @@ pub(super) enum Change {
     Start(Box<Play>),
     Progress(u64, u64, bool),
     Clear,
+    /// Merge plays downloaded by history sync (see `super::sync`). Never
+    /// written to the journal itself; the worker rewrites the journal with
+    /// the merged, deduplicated, chronological result.
+    #[serde(skip)]
+    Merge { plays: Vec<Play>, clear_before_ms: u64 },
 }
 
 pub(super) enum Event {
     Loaded(VecDeque<Play>),
     Error(&'static str),
     Cleared,
+    /// The journal after a sync merge (unchanged if nothing was new).
+    Synced(VecDeque<Play>),
 }
 
 pub(super) struct Journal {
@@ -41,15 +48,28 @@ impl Journal {
                 Err(_) => notify(Event::Error("Could not read local listening history.")),
             }
             for change in rx {
-                if matches!(change, Change::Clear) {
-                    match remove(&path).and(remove(&path.with_extension("tmp"))) {
-                        Ok(()) => notify(Event::Cleared),
-                        Err(_) => {
-                            notify(Event::Error("Could not delete listening history on disk. Try clearing it again."))
+                match change {
+                    Change::Clear => {
+                        match remove(&path).and(remove(&path.with_extension("tmp"))) {
+                            Ok(()) => notify(Event::Cleared),
+                            Err(_) => {
+                                notify(Event::Error("Could not delete listening history on disk. Try clearing it again."))
+                            }
                         }
                     }
-                } else if append(&path, &change).is_err() {
-                    notify(Event::Error("Could not save local listening history."));
+                    Change::Merge { plays, clear_before_ms } => {
+                        match merge(&path, plays, clear_before_ms) {
+                            Ok(log) => notify(Event::Synced(log)),
+                            Err(_) => {
+                                notify(Event::Error("Could not merge synced listening history."))
+                            }
+                        }
+                    }
+                    change => {
+                        if append(&path, &change).is_err() {
+                            notify(Event::Error("Could not save local listening history."));
+                        }
+                    }
                 }
             }
         })?;
@@ -125,6 +145,7 @@ fn read(path: &Path) -> io::Result<VecDeque<Play>> {
                 }
             }
             Change::Clear => log.clear(),
+            Change::Merge { .. } => {}
         }
     }
     if trim {
@@ -146,4 +167,51 @@ fn compact(tmp: &Path, log: &VecDeque<Play>) -> io::Result<()> {
     }
     file.flush()?;
     file.get_ref().sync_all()
+}
+
+/// Merges downloaded plays into the journal file: drops plays at or before
+/// a clear tombstone, deduplicates by (started_ms, uri) keeping the longest
+/// heard time, sorts chronologically and rewrites the file compacted.
+/// Runs on the journal worker thread, so it cannot race appends. When
+/// nothing actually changes the file is left untouched.
+fn merge(path: &Path, remote: Vec<Play>, clear_before_ms: u64) -> io::Result<VecDeque<Play>> {
+    use std::collections::HashMap;
+    let current = read(path)?;
+    let fingerprint = |log: &VecDeque<Play>| {
+        log.iter().map(|p| (p.started_ms, p.uri.clone(), p.heard_ms, p.skipped)).collect::<Vec<_>>()
+    };
+    let before = fingerprint(&current);
+    let mut by_key: HashMap<(u64, String), Play> = HashMap::new();
+    for play in current.into_iter().chain(remote) {
+        if play.started_ms <= clear_before_ms {
+            continue;
+        }
+        match by_key.entry((play.started_ms, play.uri.clone())) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let kept = entry.get_mut();
+                if play.heard_ms > kept.heard_ms {
+                    kept.heard_ms = play.heard_ms;
+                    kept.skipped = play.skipped;
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(play);
+            }
+        }
+    }
+    let mut merged: Vec<Play> = by_key.into_values().collect();
+    merged.sort_by_key(|p| p.started_ms);
+    if merged.len() > KEEP {
+        merged.drain(..merged.len() - KEEP);
+    }
+    let merged: VecDeque<Play> = merged.into();
+    if fingerprint(&merged) == before {
+        return Ok(merged);
+    }
+    let tmp = path.with_extension("tmp");
+    let result = compact(&tmp, &merged).and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map(|_| merged)
 }
