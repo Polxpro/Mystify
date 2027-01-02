@@ -106,7 +106,16 @@ pub(super) fn note_local_clear(user: &str) {
 /// `None` (sync off, no error shown) otherwise.
 pub(super) fn maybe_start(user: &str, enabled: bool) -> Option<Sync> {
     let raw = fs::read(data_dir().join("sync.json")).ok()?;
-    let config: Config = serde_json::from_slice(&raw).ok()?;
+    // Windows PowerShell 5.1 writes UTF-8 with a BOM, which serde_json
+    // rejects; strip it so a hand-written sync.json still parses.
+    let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    let config: Config = match serde_json::from_slice(raw) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("[mystify-sync] sync.json is not valid: {error}");
+            return None;
+        }
+    };
     if !config.enabled || config.token.trim().is_empty() {
         return None;
     }
